@@ -69,5 +69,22 @@
   "panel.aggregate.noSessions": "لا توجد جلسات سابقة",
   "tooltip.lastModel": "نموذج آخر رسالة",
   "statusBar.turnAiTime": "وقت الذكاء",
-  "tooltip.turnAiTime": "وقت الذكاء للجولة"
+  "statusBar.turnAvgSpeed": "الدور {0}",
+  "tooltip.turnAiTime": "وقت الذكاء للجولة",
+  "tooltip.turnAvgSpeed": "متوسط سرعة الدور",
+  "tooltip.sessionAvgSpeed": "متوسط سرعة الجلسة",
+  "panel.turnAvgSpeed": "متوسط الدور",
+  "panel.sessionAvgSpeed": "متوسط الجلسة",
+  "panel.avgSpeed": "متوسط السرعة",
+  "panel.contextWindow": "نافذة السياق",
+  "panel.contextRemaining": "المتبقي",
+  "tooltip.contextWindow": "نافذة السياق",
+  "tooltip.contextUsed": "المستخدم",
+  "tooltip.contextRemaining": "المتبقي",
+  "tooltip.contextSource": "مصدر النافذة",
+  "context.source.override": "إعداد يدوي",
+  "context.source.model1m": "نموذج [1m]",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "افتراضي النموذج",
+  "context.source.default": "افتراضي"
 }

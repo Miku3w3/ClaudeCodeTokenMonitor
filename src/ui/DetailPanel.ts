@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import type { PerMessageStats, AggregatedData, SessionIndexEntry, ModelStatEntry } from '../model/types';
 import type { AgentStats } from '../core/agentView';
+import type { ContextStatus } from '../core/contextWindow';
 
 export interface PanelData {
   sessionId: string;
@@ -20,6 +21,12 @@ export interface PanelData {
   lastUpdatedAt: string;
   /** Accumulated AI working time in current turn (ms) */
   turnAiTimeMs?: number;
+  /** Average output speed of the latest completed turn (token/s); stays on the previous turn while one is running */
+  turnAvgSpeed?: number | null;
+  /** Average output speed over the whole session (token/s) */
+  sessionAvgSpeed?: number | null;
+  /** Context-window usage of the main agent, or null when not computable */
+  context?: ContextStatus | null;
   lang?: string;
   currency?: string;
   pollIntervalMs?: number;
@@ -152,6 +159,11 @@ export class DetailPanel implements vscode.WebviewViewProvider {
       aggSessionsCount: t('panel.aggregate.sessionsCount'),
       aggNoSessions: t('panel.aggregate.noSessions'),
       turnAiTime: t('panel.turnAiTime'),
+      turnAvgSpeed: t('panel.turnAvgSpeed'),
+      sessionAvgSpeed: t('panel.sessionAvgSpeed'),
+      avgSpeed: t('panel.avgSpeed'),
+      contextWindow: t('panel.contextWindow'),
+      contextRemaining: t('panel.contextRemaining'),
     };
   }
 
@@ -248,6 +260,11 @@ export class DetailPanel implements vscode.WebviewViewProvider {
       aggSessionsCount: t('panel.aggregate.sessionsCount'),
       aggNoSessions: t('panel.aggregate.noSessions'),
       turnAiTime: t('panel.turnAiTime'),
+      turnAvgSpeed: t('panel.turnAvgSpeed'),
+      sessionAvgSpeed: t('panel.sessionAvgSpeed'),
+      avgSpeed: t('panel.avgSpeed'),
+      contextWindow: t('panel.contextWindow'),
+      contextRemaining: t('panel.contextRemaining'),
     };
     const strJson = JSON.stringify(STR);
     const dirAttr = isRTL ? ' dir="rtl"' : '';
@@ -338,6 +355,14 @@ export class DetailPanel implements vscode.WebviewViewProvider {
   .agent-breakdown th, .agent-breakdown td { padding: 3px 6px; font-size: 10px; }
   .agent-breakdown th:first-child, .agent-breakdown td:first-child { text-align: left; }
   .empty-row td { text-align: center !important; color: var(--muted); padding: 16px !important; }
+  /* v1.4.0 context window */
+  .context-card { margin-bottom: 10px; padding: 8px 10px; background: var(--card-bg); border: 1px solid var(--border); border-radius: 6px; }
+  .context-card-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; font-weight: 600; margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+  .context-card-foot { margin-top: 4px; font-size: 10px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+  .context-bar { height: 8px; border-radius: 4px; overflow: hidden; background: var(--border); }
+  .context-fill { height: 100%; background: var(--accent); }
+  .context-fill.warn { background: var(--warn); }
+  .context-fill.danger { background: var(--vscode-charts-red, #f14c4c); }
   /* Narrow side panels */
   @media (max-width: 380px) {
     th, td { padding: 3px 4px; }
@@ -608,6 +633,15 @@ function fmtThink(ms) {
   if (ms < 60000) return (ms / 1000).toFixed(1) + 's';
   return Math.floor(ms/60000) + 'm ' + Math.round((ms%60000)/1000) + 's';
 }
+function fmtSpeed(v) {
+  if (v === null || v === undefined || !isFinite(v) || v <= 0) return '—';
+  return (v >= 10 ? Math.round(v) : Math.round(v * 10) / 10) + ' token/s';
+}
+function fmtPct(p) {
+  if (p === null || p === undefined || !isFinite(p) || p <= 0) return '0%';
+  var r = Math.round(p * 10) / 10;
+  return (r % 1 === 0 ? String(r) : r.toFixed(1)) + '%';
+}
 function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 function fmtTime(ts) {
   try {
@@ -751,6 +785,7 @@ function renderFull(s) {
               '<div class="stat-card"><div class="label">&#10060; ' + STR.cacheMiss + '</div><div class="value">' + fmtTokens(ms.cacheMiss) + '</div></div>' +
               '<div class="stat-card"><div class="label">&#128200; ' + STR.hitRate + '</div><div class="value">' + hitRate + '</div></div>' +
               '<div class="stat-card"><div class="label">&#128228; ' + STR.output + '</div><div class="value">' + fmtTokens(ms.outputTokens) + '</div></div>' +
+              '<div class="stat-card"><div class="label">&#9889; ' + STR.avgSpeed + '</div><div class="value">' + fmtSpeed(ms.outputSpeed) + '</div></div>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -773,6 +808,7 @@ function renderFull(s) {
           '<div class="stat-card"><div class="label">&#10060; ' + STR.cacheMiss + '</div><div class="value">' + fmtTokens(ms.cacheMiss) + '</div></div>' +
           '<div class="stat-card"><div class="label">&#128200; ' + STR.hitRate + '</div><div class="value">' + hitRate + '</div></div>' +
           '<div class="stat-card"><div class="label">&#128228; ' + STR.output + '</div><div class="value">' + fmtTokens(ms.outputTokens) + '</div></div>' +
+          '<div class="stat-card"><div class="label">&#9889; ' + STR.avgSpeed + '</div><div class="value">' + fmtSpeed(ms.outputSpeed) + '</div></div>' +
         '</div>' +
       '</div>';
     }).join('');
@@ -787,6 +823,8 @@ function renderFull(s) {
       '<div class="stat-card"><div class="label">&#128200; ' + STR.hitRate + '</div><div class="value">' + cumHitRate + '</div></div>' +
       '<div class="stat-card"><div class="label">&#128228; ' + STR.outputTokens + '</div><div class="value">' + fmtTokens(s.cumulativeOutputTokens) + '</div></div>' +
       '<div class="stat-card"><div class="label">&#9203; ' + STR.turnAiTime + '</div><div class="value turn-ai">' + fmtThink(s.turnAiTimeMs) + '</div></div>' +
+      '<div class="stat-card"><div class="label">&#9889; ' + STR.turnAvgSpeed + '</div><div class="value">' + fmtSpeed(s.turnAvgSpeed) + '</div></div>' +
+      '<div class="stat-card"><div class="label">&#128640; ' + STR.sessionAvgSpeed + '</div><div class="value">' + fmtSpeed(s.sessionAvgSpeed) + '</div></div>' +
     '</div>';
   }
 
@@ -798,12 +836,27 @@ function renderFull(s) {
     visibleMsgs = allMsgs.filter(function(m) { return m.source === 'subagent'; });
   }
 
+  // Context-window card (main agent, current or end of a historical session)
+  var contextHtml = '';
+  if (s.context && s.context.totalTokens > 0) {
+    var cx = s.context;
+    var cxPct = isFinite(cx.percent) ? cx.percent : 0;
+    var cxWidth = Math.max(0, Math.min(100, cxPct));
+    var cxCls = cxPct >= 90 ? ' danger' : (cxPct >= 80 ? ' warn' : '');
+    contextHtml = '<div class="context-card">' +
+      '<div class="context-card-head"><span>&#129504; ' + STR.contextWindow + '</span>' +
+        '<span>' + fmtTokens(cx.usedTokens) + ' / ' + fmtTokens(cx.totalTokens) + ' (' + fmtPct(cxPct) + ')</span></div>' +
+      '<div class="context-bar"><div class="context-fill' + cxCls + '" style="width:' + cxWidth.toFixed(1) + '%"></div></div>' +
+      '<div class="context-card-foot">' + STR.contextRemaining + ': ' + fmtTokens(cx.remainingTokens) + '</div>' +
+    '</div>';
+  }
+
   var html =
     '<div class="header">' +
       '<h2>' + esc(s.title) + '</h2>' +
       '<div class="meta">' + STR.lastModel + ': ' + esc(s.model) + ' | ' + s.messageCount + ' ' + STR.messagesCount + '</div>' +
     '</div>' +
-    statsHtml + agentSplitHtml + modelStatsHtml + agentBreakdownHtml +
+    contextHtml + statsHtml + agentSplitHtml + modelStatsHtml + agentBreakdownHtml +
     '<div class="table-container"><table>' +
       '<thead><tr><th>#</th><th>' + STR.type + '</th><th>' + STR.modelLabel + '</th><th>' + STR.totalInput + '</th><th>' + STR.cacheHits + '</th><th>' + STR.cacheMiss + '</th><th>' + STR.output + '</th><th>' + STR.hitRate + '</th><th>' + STR.cost + '</th><th>' + STR.thinking + '</th></tr></thead>' +
       '<tbody>' +
@@ -871,6 +924,7 @@ function renderAggregated(a) {
           '<div class="stat-card"><div class="label">&#10060; ' + STR.cacheMiss + '</div><div class="value">' + fmtTokens(ms.cacheMiss) + '</div></div>' +
           '<div class="stat-card"><div class="label">&#128200; ' + STR.hitRate + '</div><div class="value">' + mHitRate + '</div></div>' +
           '<div class="stat-card"><div class="label">&#128228; ' + STR.output + '</div><div class="value">' + fmtTokens(ms.outputTokens) + '</div></div>' +
+          '<div class="stat-card"><div class="label">&#9889; ' + STR.avgSpeed + '</div><div class="value">' + fmtSpeed(ms.outputSpeed) + '</div></div>' +
         '</div>' +
       '</div>';
     }).join('');

@@ -18,6 +18,11 @@ const {
   getPricingCatalog,
 } = require('../out/model/pricing.js');
 
+// No built-in price table in production; tests load the fixture catalog.
+setPricingCatalog(JSON.parse(
+  require('node:fs').readFileSync(new URL('./fixtures/pricing.catalog.json', import.meta.url), 'utf-8'),
+));
+
 /** Beijing wall-clock time → epoch ms. */
 const beijing = (y, mo, d, h, mi = 0) => Date.UTC(y, mo - 1, d, h - 8, mi);
 

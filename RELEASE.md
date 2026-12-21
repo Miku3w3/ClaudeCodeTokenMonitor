@@ -10,7 +10,7 @@
 ## 0. 发布前检查
 
 ```bash
-cd "d:/Jobs/claude-code/vscode-claude-token-monitor"
+cd "d:/Jobs/02-development/claude-code/vscode-claude-token-monitor"
 
 npm test                     # 编译 + 全部单元测试,必须 0 失败
 node -e "console.log(require('./package.json').version)"
@@ -30,12 +30,12 @@ node -e "console.log(require('./package.json').version)"
 
 ```bash
 npx vsce package
-mv -f claude-code-token-monitor-<version>.vsix archive/
+mv -f claude-code-token-monitor-<version>.vsix archive/vsix-history/
 ```
 
-产物在 `archive/claude-code-token-monitor-<version>.vsix`。
+产物在 `archive/vsix-history/claude-code-token-monitor-<version>.vsix`。
 
-检查包内容(应该只有 `package.json`、`out/`、`pricing.json`、`icon.png`、README/CHANGELOG/LICENSE 等运行必需文件):
+检查包内容(应该只有 `package.json`、`out/`、`icon.png`、README/CHANGELOG/LICENSE 等运行必需文件):
 
 ```bash
 ./node_modules/.bin/vsce ls --tree
@@ -50,7 +50,7 @@ mv -f claude-code-token-monitor-<version>.vsix archive/
 
 ```bash
 "C:/Program Files/Miku3w3/VSCode-win32-x64-1.138.0/bin/code.cmd" \
-  --install-extension "d:/Jobs/claude-code/vscode-claude-token-monitor/archive/claude-code-token-monitor-<version>.vsix" --force
+  --install-extension "d:/Jobs/02-development/claude-code/vscode-claude-token-monitor/archive/vsix-history/claude-code-token-monitor-<version>.vsix" --force
 ```
 
 > VSCode 路径带版本号,升级后会变 —— 先 `ls "C:/Program Files/Miku3w3/"` 确认。
@@ -94,7 +94,7 @@ tag 必须带 `v` 前缀,且与 `package.json` 版本完全一致。**tag 只是
    v1.3.0 — Accurate Costs · Subagent Tracking · Offline Pricing
    ```
 4. **Describe this release** → 粘贴 `docs/release-notes-v<version>.md` 的内容(英文在前,`---` + `# 中文版` 隔开)
-5. **Attach binaries** → 上传 `archive/claude-code-token-monitor-<version>.vsix`
+5. **Attach binaries** → 上传 `archive/vsix-history/claude-code-token-monitor-<version>.vsix`
 6. 不要勾 "Set as a pre-release"
 7. **Publish release**
 
@@ -106,7 +106,7 @@ tag 必须带 `v` 前缀,且与 `package.json` 版本完全一致。**tag 只是
 
 ```bash
 export VSCE_PAT=<你的PAT>
-npx vsce publish --packagePath archive/claude-code-token-monitor-<version>.vsix
+npx vsce publish --packagePath archive/vsix-history/claude-code-token-monitor-<version>.vsix
 ```
 
 - 版本号已存在会报错;确实要覆盖加 `--skip-duplicate`(它只是跳过重复,不会覆盖)
@@ -134,7 +134,7 @@ npx vsce publish --packagePath archive/claude-code-token-monitor-<version>.vsix
 | `npm test` | 编译并运行单元测试 |
 | `npx vsce package` | 打包成 .vsix |
 | `./node_modules/.bin/vsce ls --tree` | 查看打包内容 |
-| `node scripts/update-pricing.js --validate` | 离线校验 `pricing.json` |
+| `node scripts/update-pricing.js --validate --out test/fixtures/pricing.catalog.json` | 离线校验定价目录 |
 | `node scripts/update-pricing.js --dry-run` | 试跑每日定价更新(需要 AI key) |
 | `node scripts/release-notes.js <version>` | 打印 changelog 里某一版的正文 |
 

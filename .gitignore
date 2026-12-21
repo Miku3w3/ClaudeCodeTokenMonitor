@@ -9,3 +9,7 @@ extract_tmp/
 # Internal operations notes — never publish these (server address, deploy steps, audit raw data).
 docs/audit/
 docs/pricing-hosting.md
+
+# Local planning / progress notes
+/PLAN.md
+/PROGRESS.md

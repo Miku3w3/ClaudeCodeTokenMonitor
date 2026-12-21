@@ -14,6 +14,8 @@ pricing-overrides.json
 media/
 webview/
 RELEASE.md
+PLAN.md
+PROGRESS.md
 *.vsix
 **/*.vsix
 out/**/*.d.ts

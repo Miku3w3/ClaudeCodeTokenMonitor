@@ -25,12 +25,12 @@ import {
   convertCurrency,
   getPricingCatalog,
 } from '../model/CostCalculator';
-import { finiteNumber, normalizeUsage, isBetterSnapshot } from '../core/usage';
+import { finiteNumber, normalizeUsage, isBetterSnapshot, isSyntheticModel } from '../core/usage';
 
 // ─── Public API ─────────────────────────────────────────────────
 
 /** Bump this when the index schema changes or old data needs invalidation. */
-const CURRENT_INDEX_VERSION = 5;
+const CURRENT_INDEX_VERSION = 6;
 
 let index: SessionIndex | null = null;
 
@@ -297,6 +297,11 @@ function parseSessionFiles(
       }
 
       if (obj.type !== 'assistant' || obj.message?.role !== 'assistant' || !obj.message?.usage) {
+        continue;
+      }
+      // `<synthetic>` lines are API-error / local-notice placeholders, not
+      // model responses (same rule as TranscriptParser.parseLine).
+      if (isSyntheticModel(obj.message.model)) {
         continue;
       }
 

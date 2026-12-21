@@ -69,5 +69,22 @@
   "panel.aggregate.noSessions": "Нет истории сессий",
   "tooltip.lastModel": "Модель последнего сообщения",
   "statusBar.turnAiTime": "Время ИИ",
-  "tooltip.turnAiTime": "Время ИИ за раунд"
+  "statusBar.turnAvgSpeed": "Ход {0}",
+  "tooltip.turnAiTime": "Время ИИ за раунд",
+  "tooltip.turnAvgSpeed": "Средняя скорость хода",
+  "tooltip.sessionAvgSpeed": "Средняя скорость сессии",
+  "panel.turnAvgSpeed": "Средняя за ход",
+  "panel.sessionAvgSpeed": "Среднее за сессию",
+  "panel.avgSpeed": "Средняя скорость",
+  "panel.contextWindow": "Окно контекста",
+  "panel.contextRemaining": "Осталось",
+  "tooltip.contextWindow": "Окно контекста",
+  "tooltip.contextUsed": "Использовано",
+  "tooltip.contextRemaining": "Осталось",
+  "tooltip.contextSource": "Источник окна",
+  "context.source.override": "Ручная настройка",
+  "context.source.model1m": "Модель [1m]",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "По умолчанию для модели",
+  "context.source.default": "По умолчанию"
 }

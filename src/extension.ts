@@ -9,7 +9,10 @@ import {
   calculateCostDetail, normalizeModelName, formatCost, abbreviateTokens,
   resolvePricing, convertCurrency,
 } from './model/CostCalculator';
-import { normalizeUsage, isBetterSnapshot } from './core/usage';
+import { normalizeUsage, isBetterSnapshot, sameUsage } from './core/usage';
+import { generationElapsedMs, formatSpeed, averageSpeedOfMessages, averageSpeedByModel, lastCompletedTurnSpeed, resolveInFlight, liveTurnAiTimeMs } from './core/speed';
+import type { InFlightState } from './core/speed';
+import { computeContextStatus, formatContextPercent, contextLevel, readContextEnv } from './core/contextWindow';
 import { TranscriptTailer } from './core/transcriptTailer';
 import { replayTranscriptLines, type TranscriptSource } from './core/replay';
 import { buildAgentStats, recentMessages } from './core/agentView';
@@ -24,14 +27,17 @@ import { DetailPanel } from './ui/DetailPanel';
 import type { PanelData } from './ui/DetailPanel';
 import { t, initI18n, isRTL } from './i18n/index';
 import { getConfig } from './config/settings';
-import { checkForUpdates, loadBundledPricing } from './model/pricing-fetcher';
-import { getRatesUpdatedAt, getRatesSource } from './model/pricing';
+import { checkForUpdates, loadCachedPricing } from './model/pricing-fetcher';
+import { getRatesUpdatedAt, getRatesSource, onPricingCatalogChange } from './model/pricing';
 import type { ExtensionConfig } from './model/types';
 import * as SessionStore from './data/SessionStore';
 
 // ─── Globals ──────────────────────────────────────────────────
 let statusBarItem: vscode.StatusBarItem;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+/** Lightweight refresh while a response is in flight (ticks the live AI time). */
+let liveTicker: ReturnType<typeof setInterval> | null = null;
+let liveTickCount = 0;
 let detailPanel: DetailPanel;
 /** Reused standalone dashboard panel (status-bar button). */
 let standalonePanel: vscode.WebviewPanel | null = null;
@@ -47,6 +53,8 @@ let extensionId = 'local.claude-code-token-monitor';
 
 // Current session state
 let currentSessionId = '';
+/** Working directory of the live session (for project-level Claude settings). */
+let currentSessionCwd = '';
 let currentTitle = '';
 let currentModel = 'unknown';
 let cumulativeInput = 0, cumulativeOutput = 0, cumulativeCacheRead = 0, cumulativeCacheCreation = 0, cumulativeCost = 0;
@@ -59,8 +67,17 @@ const mainTailer = new TranscriptTailer();
 const subagentTailers = new Map<string, TranscriptTailer>();
 /** message.id → index in `messages`, so later snapshots can replace earlier ones. */
 const messageIndexByKey = new Map<string, number>();
+/** message.id → timestamp the request started (for timing/speed across snapshots). */
+const messageRequestStartByKey = new Map<string, number>();
+/** message.id → timestamp the first content block started streaming (null = no duration field; fall back to request start). */
+const messageGenStartByKey = new Map<string, number | null>();
+/** Subagent transcript file → timestamp of its preceding event (request start). */
+const subagentPendingTs = new Map<string, number>();
 let unknownCostMessages = 0;
 let pendingUserTs: number | null = null;
+/** Latest live /compact reset (`compactMetadata.postTokens`) for the current session. */
+let contextResetTokens: number | null = null;
+let contextResetTs = 0;
 let turnAiAccumulatorMs = 0;
 let turnTokens = 0;
 let turnCost = 0;
@@ -483,6 +500,7 @@ function poll(): void {
       active = { sessionId: newest.sessionId, cwd: newest.cwd };
     }
     const activeIsLive = sessions.some(s => s.sessionId === active!.sessionId);
+    currentSessionCwd = active.cwd;
 
     // 3. Build transcript path
     const encoded = encodeProjectPath(active.cwd);
@@ -540,12 +558,31 @@ function processEvent(
   event: NonNullable<ReturnType<typeof parseLine>>,
   fromSubagent: boolean,
   agentId?: string,
+  fileKey?: string,
 ): boolean {
   if (fromSubagent) {
     // Subagent transcripts contain their own user prompts and tool results;
-    // only their assistant usage belongs in the parent session's totals.
+    // only their assistant usage belongs in the parent session's totals, but
+    // their timestamps define the request start for that subagent's timing.
+    if (event.type === 'user' || event.type === 'tool_result') {
+      if (fileKey) {
+        const ts = new Date(event.timestamp).getTime();
+        if (Number.isFinite(ts)) subagentPendingTs.set(fileKey, ts);
+      }
+      return false;
+    }
     if (event.type !== 'assistant' || !event.usage) return false;
   } else if (event.sessionId && currentSessionId && event.sessionId !== currentSessionId) {
+    return false;
+  }
+
+  if (event.type === 'compact') {
+    const ts = new Date(event.timestamp).getTime();
+    if (typeof event.compactPostTokens === 'number' && event.compactPostTokens > 0 && Number.isFinite(ts)) {
+      contextResetTokens = event.compactPostTokens;
+      contextResetTs = ts;
+      return true;
+    }
     return false;
   }
 
@@ -599,12 +636,14 @@ function processEvent(
   );
   const costCNY = detail.known ? convertCurrency(detail.amount, detail.currency, 'CNY') : 0;
   currentModel = model;
+  const finished = Boolean(event.stopReason);
 
   const existingIdx = messageIndexByKey.get(key);
   if (existingIdx !== undefined) {
     // Another streaming snapshot of the same API response. Replace it in
     // place (never add a second message); later lines usually carry more
-    // complete output tokens, but a trailing placeholder must not win.
+    // complete output tokens, but a trailing placeholder must not win. On
+    // equal counts prefer the snapshot carrying stop_reason (the final line).
     const old = messages[existingIdx];
     const oldUsage = {
       inputTokens: old.inputTokens,
@@ -612,7 +651,9 @@ function processEvent(
       cacheCreationTokens: old.cacheCreationTokens,
       outputTokens: old.outputTokens,
     };
-    if (!isBetterSnapshot(usage, oldUsage)) return false;
+    const better = isBetterSnapshot(usage, oldUsage)
+      || (finished && !old.stopReason && sameUsage(usage, oldUsage));
+    if (!better) return false;
 
     const oldTotal = oldUsage.inputTokens + oldUsage.cacheReadTokens
       + oldUsage.cacheCreationTokens + oldUsage.outputTokens;
@@ -628,6 +669,22 @@ function processEvent(
     if (old.costKnown === false) unknownCostMessages = Math.max(0, unknownCostMessages - 1);
     if (!detail.known) unknownCostMessages++;
 
+    const isSub = old.source === 'subagent';
+    const requestStart = messageRequestStartByKey.get(key) ?? null;
+    const genStart = messageGenStartByKey.get(key) ?? null;
+    let newThink = old.thinkingTimeMs;
+    if (Number.isFinite(tsMs)) {
+      const elapsed = generationElapsedMs(genStart, requestStart, tsMs);
+      if (elapsed !== null) {
+        if (!isSub && elapsed !== old.thinkingTimeMs) {
+          turnAiAccumulatorMs += elapsed - (old.thinkingTimeMs ?? 0);
+        }
+        newThink = elapsed;
+        if (!isSub) pendingUserTs = tsMs;
+        else if (fileKey) subagentPendingTs.set(fileKey, tsMs);
+      }
+    }
+
     messages[existingIdx] = {
       ...old,
       timestamp: event.timestamp,
@@ -636,10 +693,14 @@ function processEvent(
       cacheReadTokens: usage.cacheReadTokens,
       cacheCreationTokens: usage.cacheCreationTokens,
       model,
+      requestedModel: event.requestedModel ?? old.requestedModel,
       costCNY,
       costNative: detail.amount,
       costCurrency: detail.currency,
       costKnown: detail.known,
+      thinkingTimeMs: newThink,
+      stopReason: event.stopReason ?? old.stopReason,
+      turnAiTimeMs: isSub ? old.turnAiTimeMs : turnAiAccumulatorMs,
       source: fromSubagent ? 'subagent' : 'main',
       agentId: fromSubagent ? agentId : undefined,
       agentLabel: fromSubagent && agentId ? agentId.slice(0, 8) : undefined,
@@ -647,21 +708,42 @@ function processEvent(
     return true;
   }
 
-  let thinkTime: number | null = null;
-  if (!fromSubagent && pendingUserTs !== null) {
-    thinkTime = tsMs - pendingUserTs;
-    turnAiAccumulatorMs += thinkTime;
-    // Measure the next assistant in this turn from this one; tool_results refine it.
-    pendingUserTs = tsMs;
+  // First snapshot of a new response: remember where the request started and
+  // where the first content block began streaming (its duration field gives
+  // the stream start) so later snapshots and historical replay measure from
+  // the same points. Without a duration field the response falls back to the
+  // request-start timing.
+  const requestStartTs = fromSubagent
+    ? (fileKey ? subagentPendingTs.get(fileKey) ?? null : null)
+    : pendingUserTs;
+  const genStartTs = typeof event.blockStartTs === 'number' && Number.isFinite(event.blockStartTs)
+    ? event.blockStartTs
+    : null;
+  messageGenStartByKey.set(key, genStartTs);
+  const thinkTime = Number.isFinite(tsMs)
+    ? generationElapsedMs(genStartTs, requestStartTs, tsMs)
+    : null;
+  if (thinkTime !== null) {
+    if (!fromSubagent) {
+      turnAiAccumulatorMs += thinkTime;
+      // Measure the next assistant in this turn from this one; tool_results refine it.
+      pendingUserTs = tsMs;
+    } else if (fileKey) {
+      subagentPendingTs.set(fileKey, tsMs);
+    }
+  }
+  if (requestStartTs !== null && Number.isFinite(requestStartTs)) {
+    messageRequestStartByKey.set(key, requestStartTs);
   }
 
   const msg: PerMessageStats = {
     uuid: event.uuid, messageId: key, timestamp: event.timestamp, isUserMessage: false,
     inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
     cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens,
-    model, costCNY, costNative: detail.amount, costCurrency: detail.currency,
+    model, requestedModel: event.requestedModel, costCNY, costNative: detail.amount, costCurrency: detail.currency,
     costKnown: detail.known, thinkingTimeMs: thinkTime,
-    turnAiTimeMs: turnAiAccumulatorMs,
+    stopReason: event.stopReason,
+    turnAiTimeMs: fromSubagent ? undefined : turnAiAccumulatorMs,
     source: fromSubagent ? 'subagent' : 'main',
     agentId: fromSubagent ? agentId : undefined,
     agentLabel: fromSubagent && agentId ? agentId.slice(0, 8) : undefined,
@@ -700,7 +782,10 @@ function readSubagentEvents(sessionId: string, mainTranscriptPath: string, canRe
 
   const present = new Set(files);
   for (const file of Array.from(subagentTailers.keys())) {
-    if (!present.has(file)) subagentTailers.delete(file);
+    if (!present.has(file)) {
+      subagentTailers.delete(file);
+      subagentPendingTs.delete(file);
+    }
   }
 
   let changed = false;
@@ -730,7 +815,7 @@ function readSubagentEvents(sessionId: string, mainTranscriptPath: string, canRe
       return replayed;
     }
     for (const event of result.events) {
-      if (processEvent(event, true, agentIdFromFile(file))) changed = true;
+      if (processEvent(event, true, agentIdFromFile(file), file)) changed = true;
     }
   }
   return changed;
@@ -752,6 +837,89 @@ function collectJsonlFiles(dir: string, out: string[], depth: number): void {
 }
 
 // ─── Status bar ───────────────────────────────────────────────
+
+/** A response stops counting as "in flight" after this long without finishing. */
+const GENERATION_STALE_MS = 5 * 60 * 1000;
+/** Refresh cadence while a response is in flight (ticks the live AI time). */
+const LIVE_TICK_MS = 500;
+/** Push the webview every N ticks while generating (~1 s) instead of every tick. */
+const WEBVIEW_PUSH_EVERY_TICKS = 2;
+
+/**
+ * In-flight response state of the main agent (request start, elapsed time and
+ * the newest snapshot already counted into the turn AI time), or null when the
+ * session is idle / the pending response is stale. Pure logic lives in
+ * core/speed.ts so it is unit-tested.
+ */
+function getInFlightState(nowMs = Date.now()): InFlightState | null {
+  return resolveInFlight(messages, {
+    nowMs,
+    pendingUserTs,
+    requestStartFor: key => messageRequestStartByKey.get(key) ?? null,
+    staleMs: GENERATION_STALE_MS,
+  });
+}
+
+/** Real-time AI working time of the current turn (ticks while a response is in flight). */
+function liveTurnAiMs(nowMs = Date.now()): number {
+  return liveTurnAiTimeMs(turnAiAccumulatorMs, nowMs, getInFlightState(nowMs));
+}
+
+/**
+ * Start the 0.5 s refresh while a response is in flight and stop it as soon as
+ * the session is idle — the status bar, tooltip and panel then show the exact
+ * settled values again with zero timer overhead.
+ */
+function syncLiveTicker(): void {
+  const generating = getInFlightState() !== null;
+  if (generating && liveTicker === null) {
+    liveTickCount = 0;
+    liveTicker = setInterval(() => {
+      if (getInFlightState() === null) {
+        syncLiveTicker();
+        updateStatusBar();
+        return;
+      }
+      liveTickCount++;
+      updateStatusBar();
+      if (liveTickCount % WEBVIEW_PUSH_EVERY_TICKS === 0) pushToWebview();
+    }, LIVE_TICK_MS);
+  } else if (!generating && liveTicker !== null) {
+    clearInterval(liveTicker);
+    liveTicker = null;
+  }
+}
+
+/** Speed fields shared by the live panel and historical session payloads. */
+function speedFieldsFor(list: PerMessageStats[]) {
+  return {
+    turnAvgSpeed: lastCompletedTurnSpeed(list),
+    sessionAvgSpeed: averageSpeedOfMessages(list),
+  };
+}
+
+/** Context-window status shared by the status bar, tooltip, panel and JSON output. */
+function contextStatusFor(list: PerMessageStats[], live: boolean, cwd?: string) {
+  return computeContextStatus(list, {
+    env: readContextEnv(cwd || currentSessionCwd || undefined),
+    overrideTokens: currentConfig.contextWindowTokens || 0,
+    resetTokens: live ? contextResetTokens : null,
+    resetTsMs: live ? contextResetTs : undefined,
+    fallbackModel: live ? currentModel : undefined,
+  });
+}
+
+/** Localized label for where the context window size came from. */
+function contextSourceLabel(source: string): string {
+  switch (source) {
+    case 'override': return t('context.source.override');
+    case 'model1m': return t('context.source.model1m');
+    case 'env': return t('context.source.env');
+    case 'model-native': return t('context.source.modelNative');
+    default: return t('context.source.default');
+  }
+}
+
 function updateStatusBar(): void {
   if (!currentSessionId || messageCount === 0) {
     statusBarItem.text = `$(pulse) ${t('statusBar.idle')}`;
@@ -759,6 +927,7 @@ function updateStatusBar(): void {
       `**${t('statusBar.noData')}**\n\n${t('panel.noSessionHint')}`
     );
     statusBarItem.backgroundColor = undefined;
+    syncLiveTicker();
     return;
   }
 
@@ -768,6 +937,9 @@ function updateStatusBar(): void {
   const currency = currentConfig.resolvedCurrency;
   const displayCumulativeCost = costInDisplayCurrency(cumulativeCost, currency);
   const unknownMark = unknownCostMessages > 0 ? '?' : '';
+  const turnAvgSpeed = lastCompletedTurnSpeed(messages);
+  const turnAiMs = liveTurnAiMs();
+  const ctx = contextStatusFor(messages, true);
 
   // Compact mode: only title + cumulative
   if (currentConfig.compactMode) {
@@ -777,13 +949,22 @@ function updateStatusBar(): void {
     if (currentConfig.showModelName) {
       parts.push(currentModel);
     }
-    parts.push(`${t('statusBar.turnAiTime')} ${formatThinkTime(turnAiAccumulatorMs)}`);
+    if (currentConfig.showSpeed && turnAvgSpeed !== null) {
+      // The latest completed turn's average; while a turn is still running the
+      // previous completed turn's average stays until this one ends.
+      parts.push(`⚡ ${t('statusBar.turnAvgSpeed', { '0': formatSpeed(turnAvgSpeed) })}`);
+    }
+    if (currentConfig.showContext && ctx) {
+      parts.push(`🧠 ${abbreviateTokens(ctx.usedTokens)}/${abbreviateTokens(ctx.totalTokens)} (${formatContextPercent(ctx.percent)})`);
+    }
+    parts.push(`${t('statusBar.turnAiTime')} ${formatThinkTime(turnAiMs)}`);
     parts.push(`${abbreviateTokens(turnTokens)} ${formatCost(costInDisplayCurrency(turnCost, currency), currency)}${unknownMark}`);
     parts.push(`${t('statusBar.cumulative')} ${abbreviateTokens(totalTokens)} ${formatCost(displayCumulativeCost, currency)}${unknownMark}`);
     statusBarItem.text = `$(pulse) ${parts.join(' | ')}`;
   }
 
-  // Budget warning
+  // Budget warning and context-window severity share the status bar background
+  const ctxLevel = currentConfig.showContext && ctx ? contextLevel(ctx.percent) : 'ok';
   if (currentConfig.budgetWarning > 0 && displayCumulativeCost >= currentConfig.budgetWarning) {
     statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     if (!budgetWarned) {
@@ -793,8 +974,14 @@ function updateStatusBar(): void {
       );
     }
   } else {
-    statusBarItem.backgroundColor = undefined;
     budgetWarned = false;
+    if (ctxLevel === 'danger') {
+      statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+    } else if (ctxLevel === 'warn') {
+      statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else {
+      statusBarItem.backgroundColor = undefined;
+    }
   }
 
   // Tooltip
@@ -817,9 +1004,16 @@ function updateStatusBar(): void {
     md.appendMarkdown(`${t('tooltip.cacheMiss')}  \n  ${lastAsst.inputTokens.toLocaleString()}\n\n`);
     md.appendMarkdown(`${t('tooltip.output')}  \n  ${lastAsst.outputTokens.toLocaleString()}\n\n`);
     md.appendMarkdown(`${t('tooltip.cost')}  \n  ${formatCost(displayLastCost, currency)}${lastAsst.costKnown === false ? ' (?)' : ''}\n\n`);
-    md.appendMarkdown(`**${t('tooltip.turnAiTime')}**  \n  ${formatThinkTime(turnAiAccumulatorMs)}\n\n`);
+    md.appendMarkdown(`**${t('tooltip.turnAiTime')}**  \n  ${formatThinkTime(turnAiMs)}\n\n`);
   } else {
     md.appendMarkdown(`*${t('tooltip.noMessages')}*\n\n`);
+  }
+
+  if (ctx) {
+    md.appendMarkdown(`---\n\n**\u{1F9E0} ${t('tooltip.contextWindow')}**\n\n`);
+    md.appendMarkdown(`${t('tooltip.contextUsed')}  \n  **${ctx.usedTokens.toLocaleString()} / ${ctx.totalTokens.toLocaleString()} (${formatContextPercent(ctx.percent)})**\n\n`);
+    md.appendMarkdown(`${t('tooltip.contextRemaining')}  \n  ${ctx.remainingTokens.toLocaleString()}\n\n`);
+    md.appendMarkdown(`${t('tooltip.contextSource')}  \n  ${escapeMd(contextSourceLabel(ctx.source))}\n\n`);
   }
 
   md.appendMarkdown(`---\n\n**${t('tooltip.sessionTotal')}**\n\n`);
@@ -831,6 +1025,8 @@ function updateStatusBar(): void {
   md.appendMarkdown(`${t('tooltip.output')}  \n  ${cumulativeOutput.toLocaleString()}\n\n`);
   md.appendMarkdown(`${t('tooltip.cost')}  \n  ${formatCost(displayCumulativeCost, currency)}\n\n`);
   md.appendMarkdown(`${t('tooltip.messages')}  \n  ${messageCount}\n\n`);
+  md.appendMarkdown(`${t('tooltip.turnAvgSpeed')}  \n  ${formatSpeed(turnAvgSpeed)}\n\n`);
+  md.appendMarkdown(`${t('tooltip.sessionAvgSpeed')}  \n  ${formatSpeed(averageSpeedOfMessages(messages))}\n\n`);
 
   // Exchange rate — only show when display currency differs from the model's native currency
   const rateTo = currency;
@@ -843,6 +1039,7 @@ function updateStatusBar(): void {
   }
 
   statusBarItem.tooltip = md;
+  syncLiveTicker();
 }
 
 // ─── Helpers ──────────────────────────────────────────────────
@@ -902,7 +1099,7 @@ function persistCurrentSession(cwd: string): void {
   upsertCurrentToIndex(cwd);
 }
 
-function scheduleIndexRefresh(): void {
+function scheduleIndexRefresh(delayMs = 15000): void {
   if (indexRefreshTimer) return;
   indexRefreshTimer = setTimeout(() => {
     indexRefreshTimer = null;
@@ -911,7 +1108,7 @@ function scheduleIndexRefresh(): void {
     } catch (err) {
       console.error('[TokenMonitor] index refresh error:', err);
     }
-  }, 15000);
+  }, delayMs);
 }
 
 function computePrimaryModel(): string {
@@ -938,8 +1135,13 @@ function resetAccumulatorState(): void {
   messageCount = 0;
   messages = [];
   messageIndexByKey.clear();
+  messageRequestStartByKey.clear();
+  messageGenStartByKey.clear();
+  subagentPendingTs.clear();
   unknownCostMessages = 0;
   pendingUserTs = null;
+  contextResetTokens = null;
+  contextResetTs = 0;
   turnAiAccumulatorMs = 0;
   turnTokens = 0;
   turnCost = 0;
@@ -954,6 +1156,7 @@ function resetSessionData(): void {
 
 function resetState(): void {
   currentSessionId = ''; currentTitle = ''; currentModel = 'unknown';
+  currentSessionCwd = '';
   resetSessionData();
   lastTranscriptPath = '';
   budgetWarned = false;
@@ -1010,11 +1213,24 @@ function writeClaudeReadable(): void {
   const totalTokens = cumulativeInput + cumulativeCacheRead + cumulativeCacheCreation + cumulativeOutput;
   const lastAsst = findLast(messages, m => !m.isUserMessage);
   const lastUser = findLast(messages, m => m.isUserMessage);
+  const ctx = contextStatusFor(messages, true);
   const data: ClaudeReadableData = {
     sessionId: currentSessionId, title: currentTitle, model: currentModel, active: true,
     cumulative: { inputTokens: cumulativeInput, cacheReadTokens: cumulativeCacheRead, outputTokens: cumulativeOutput, messageCount, totalCostCNY: cumulativeCost, totalTokens },
     lastMessage: lastAsst ? { uuid: lastAsst.uuid, timestamp: lastAsst.timestamp, type: 'assistant', model: lastAsst.model, inputTokens: lastAsst.inputTokens, cacheReadTokens: lastAsst.cacheReadTokens, outputTokens: lastAsst.outputTokens, costCNY: lastAsst.costCNY, thinkingTimeMs: lastAsst.thinkingTimeMs } : null,
     lastUserMessage: lastUser ? { uuid: lastUser.uuid, timestamp: lastUser.timestamp, thinkingTimeMs: lastAsst?.thinkingTimeMs ?? null } : null,
+    outputSpeed: {
+      turnAverage: lastCompletedTurnSpeed(messages),
+      sessionAverage: averageSpeedOfMessages(messages),
+    },
+    context: ctx ? {
+      usedTokens: ctx.usedTokens,
+      totalTokens: ctx.totalTokens,
+      percent: Math.round(ctx.percent * 100) / 100,
+      remainingTokens: ctx.remainingTokens,
+      model: ctx.model,
+      source: ctx.source,
+    } : null,
     updatedAt: new Date().toISOString(),
   };
   try { fs.writeFileSync(path.join(tokenMonitorDir(), 'current-session.json'), JSON.stringify(data, null, 2), 'utf-8'); } catch { /* */ }
@@ -1113,6 +1329,8 @@ function handleSelectSession(sessionId: string, postMsg?: (msg: any) => void): v
     agentStats: buildPanelAgentStats(msgs),
     lastUpdatedAt: new Date(entry.lastUpdatedAt).toISOString(),
     turnAiTimeMs: lastAsst?.turnAiTimeMs ?? 0,
+    ...speedFieldsFor(msgs),
+    context: contextStatusFor(msgs, false, entry.cwd),
     lang: currentConfig.resolvedLanguage,
     currency: currentConfig.resolvedCurrency,
     pollIntervalMs: currentConfig.pollIntervalMs,
@@ -1251,12 +1469,17 @@ function parseSessionTranscripts(cwd: string, sessionId: string): PerMessageStat
 
 /** Build model stats from a PerMessageStats array (for session detail views). */
 function buildModelStatsFromMessages(msgs: PerMessageStats[]): ModelStatEntry[] {
-  const map = new Map<string, { cost: number; tokens: number; inputTokens: number; cacheHits: number; cacheMiss: number; outputTokens: number }>();
+  const map = new Map<string, {
+    cost: number; tokens: number; inputTokens: number; cacheHits: number; cacheMiss: number;
+    outputTokens: number;
+  }>();
   for (const m of msgs) {
     if (m.isUserMessage) continue;
     const model = m.model;
     if (!model || model === 'unknown' || model === '<synthetic>' || model.startsWith('<')) continue;
-    const entry = map.get(model) || { cost: 0, tokens: 0, inputTokens: 0, cacheHits: 0, cacheMiss: 0, outputTokens: 0 };
+    const entry = map.get(model) || {
+      cost: 0, tokens: 0, inputTokens: 0, cacheHits: 0, cacheMiss: 0, outputTokens: 0,
+    };
     const displayCost = costInDisplayCurrency(m.costCNY, currentConfig.resolvedCurrency);
     entry.cost += displayCost;
     entry.inputTokens += m.inputTokens + m.cacheReadTokens;
@@ -1266,10 +1489,20 @@ function buildModelStatsFromMessages(msgs: PerMessageStats[]): ModelStatEntry[] 
     entry.tokens += m.inputTokens + m.cacheReadTokens + m.cacheCreationTokens + m.outputTokens;
     map.set(model, entry);
   }
-  return Array.from(map.entries()).map(([model, v]) => ({ model, ...v }));
+  const modelSpeeds = averageSpeedByModel(msgs);
+  return Array.from(map.entries()).map(([model, v]) => ({
+    model,
+    cost: v.cost,
+    tokens: v.tokens,
+    inputTokens: v.inputTokens,
+    cacheHits: v.cacheHits,
+    cacheMiss: v.cacheMiss,
+    outputTokens: v.outputTokens,
+    outputSpeed: modelSpeeds.get(model) ?? null,
+  }));
 }
 
-function buildModelStats(): Array<{ model: string; cost: number; tokens: number; inputTokens: number; cacheHits: number; cacheMiss: number; outputTokens: number }> {
+function buildModelStats(): ModelStatEntry[] {
   return buildModelStatsFromMessages(messages);
 }
 
@@ -1303,7 +1536,9 @@ function pushToWebview(): void {
     messages: toDisplayMessages(messages),
     agentStats: buildPanelAgentStats(messages),
     lastUpdatedAt: new Date().toISOString(),
-    turnAiTimeMs: turnAiAccumulatorMs,
+    turnAiTimeMs: liveTurnAiMs(),
+    ...speedFieldsFor(messages),
+    context: contextStatusFor(messages, true),
     lang: currentConfig.resolvedLanguage,
     currency: currency,
     pollIntervalMs: currentConfig.pollIntervalMs,
@@ -1331,7 +1566,9 @@ function pushToWebviewPanel(panel: vscode.WebviewPanel): void {
       messages: toDisplayMessages(messages),
       agentStats: buildPanelAgentStats(messages),
       lastUpdatedAt: new Date().toISOString(),
-      turnAiTimeMs: turnAiAccumulatorMs,
+      turnAiTimeMs: liveTurnAiMs(),
+      ...speedFieldsFor(messages),
+      context: contextStatusFor(messages, true),
       lang: currentConfig.resolvedLanguage,
       currency: currency,
       pollIntervalMs: currentConfig.pollIntervalMs,
@@ -1567,19 +1804,10 @@ export function activate(context: vscode.ExtensionContext): void {
   currentConfig = getConfig();
   initI18n(currentConfig.language, context.extensionPath);
 
-  // Load the catalog shipped inside the VSIX first — offline must always work.
-  loadBundledPricing(context.extensionPath);
-
-  // Async: scan and index existing session transcripts for cross-session views
-  setTimeout(() => {
-    try {
-      SessionStore.scanAndIndex(currentConfig.customModels);
-      console.log('[TokenMonitor] Session index scanned (' + Object.keys(SessionStore.loadIndex().sessions).length + ' sessions)');
-    } catch (err) { console.error('[TokenMonitor] scanAndIndex error:', err); }
-  }, 800);
-
-  // Async: check for pricing/rates updates (non-blocking) and keep them fresh
-  startPricingRefresh();
+  // Apply the last good remote catalog from disk before any transcript is
+  // priced. There is no bundled price table any more; without a cache, costs
+  // stay unknown until the background refresh below brings one in.
+  loadCachedPricing();
 
   console.log(`[TokenMonitor] v1.3.0 activating (${currentConfig.resolvedLanguage}/${currentConfig.resolvedCurrency})...`);
 
@@ -1605,6 +1833,31 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('claudeCodeTokenMonitor.detailPanel', detailPanel, { webviewOptions: { retainContextWhenHidden: true } })
   );
+
+  // A newly fetched (or first-ever) catalog changes what every transcript is
+  // worth: re-price the live session from the transcript and let the session
+  // index catch up shortly after.
+  context.subscriptions.push(onPricingCatalogChange(() => {
+    console.log('[TokenMonitor] Pricing catalog changed; re-pricing live session and history');
+    scheduleIndexRefresh(1000);
+    if (currentSessionId) {
+      resetSessionData();
+      poll();
+    }
+  }));
+
+  // Async: scan and index existing session transcripts for cross-session views.
+  // The cached catalog is already active (loadCachedPricing ran synchronously),
+  // so the index is priced under the same catalog the UI shows.
+  setTimeout(() => {
+    try {
+      SessionStore.scanAndIndex(currentConfig.customModels);
+      console.log('[TokenMonitor] Session index scanned (' + Object.keys(SessionStore.loadIndex().sessions).length + ' sessions)');
+    } catch (err) { console.error('[TokenMonitor] scanAndIndex error:', err); }
+  }, 800);
+
+  // Async: check for pricing/rates updates (non-blocking) and keep them fresh
+  startPricingRefresh();
 
   context.subscriptions.push(
     vscode.commands.registerCommand('claudeCodeTokenMonitor.openSettings', () => {
@@ -1678,12 +1931,34 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
-  // Force refresh pricing
+  // Force refresh pricing — report what actually happened (source, date, rates)
   context.subscriptions.push(
     vscode.commands.registerCommand('claudeCodeTokenMonitor.forceRefreshPricing', async () => {
       vscode.window.showInformationMessage('Refreshing pricing data...');
-      await checkForUpdates(currentConfig.pricingUpdateUrl || undefined, true);
-      vscode.window.showInformationMessage('Pricing data refreshed.');
+      const result = await checkForUpdates(currentConfig.pricingUpdateUrl || undefined, true);
+      const ratesLabel = result.rates === 'remote'
+        ? 'live exchange rates'
+        : result.rates === 'cache'
+          ? 'cached exchange rates'
+          : 'built-in exchange rates';
+      let sourceHost = '';
+      if (result.source) {
+        try { sourceHost = new URL(result.source).hostname; } catch { sourceHost = result.source; }
+      }
+      if (result.catalog === 'remote') {
+        vscode.window.showInformationMessage(
+          `Pricing updated from ${sourceHost || 'remote source'} (catalog ${result.updatedAt || 'no date'}) · ${ratesLabel}`
+        );
+      } else if (result.catalog === 'cache') {
+        vscode.window.showWarningMessage(
+          `Pricing server unreachable — still using the cached catalog ${result.updatedAt || '(unknown date)'}`
+          + `${sourceHost ? ` from ${sourceHost}` : ''} · ${ratesLabel}`
+        );
+      } else {
+        vscode.window.showWarningMessage(
+          `Pricing refresh failed and no cached catalog exists — costs will show as unknown · ${ratesLabel}`
+        );
+      }
     })
   );
 
@@ -1716,6 +1991,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (liveTicker) { clearInterval(liveTicker); liveTicker = null; }
   if (standaloneSyncTimer) { clearInterval(standaloneSyncTimer); standaloneSyncTimer = null; }
   if (pricingRefreshTimer) { clearInterval(pricingRefreshTimer); pricingRefreshTimer = null; }
   if (indexRefreshTimer) { clearTimeout(indexRefreshTimer); indexRefreshTimer = null; }

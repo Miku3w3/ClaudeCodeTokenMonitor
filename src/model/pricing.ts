@@ -1,10 +1,11 @@
 /**
  * Multi-provider pricing for Claude Code Token Monitor.
  *
- * Supports Aliyun Bailian (DeepSeek/Qwen, CNY), Anthropic (USD), OpenAI (USD),
- * plus user custom models and a catalog loaded from the bundled pricing.json.
- * All prices are stored in the provider's native currency and converted on
- * display.
+ * Prices come from the remote catalog (Aliyun OSS, refreshed daily) or the
+ * last good local cache; there is no built-in price table any more, because a
+ * snapshot compiled into the extension goes stale within days. User custom
+ * models are still supported. All prices are stored in the provider's native
+ * currency and converted on display.
  *
  * Resolution never guesses. An unknown model resolves to `null` and is shown
  * with an explicit "unknown pricing" marker; it is never charged at the price
@@ -18,191 +19,6 @@ import type {
   Currency,
   CustomModelConfig,
 } from './types';
-
-// ═══════════════════════════════════════════════════════════════
-// Built-in pricing table (native currency, per 1M tokens)
-// ═══════════════════════════════════════════════════════════════
-
-const PROVIDERS: ProviderMeta[] = [
-  // ── Aliyun Bailian ────────────────────────────────────────
-  {
-    id: 'aliyun-bailian',
-    name: 'Aliyun Bailian',
-    nativeCurrency: 'CNY',
-    models: {
-      'deepseek-v4.1-flash': {
-        cacheHit: 0.04, cacheMiss: 2.0, output: 8.0,
-        offPeak: { cacheHit: 0.02, cacheMiss: 1.0, output: 4.0 },
-        verified: 'bailian-2026-10-21', notes: 'cacheHit from secondary source (unverified); cache writes billed as cache miss',
-      },
-      'deepseek-v4-pro-0813': {
-        cacheHit: 0, cacheMiss: 9.0, output: 27.0,
-        offPeak: { cacheHit: 0, cacheMiss: 4.5, output: 13.5 },
-        verified: 'bailian-2026-10-21',
-      },
-      'deepseek-v4-flash-0731': {
-        cacheHit: 0, cacheMiss: 3.0, output: 9.0,
-        offPeak: { cacheHit: 0, cacheMiss: 1.5, output: 4.5 },
-        verified: 'bailian-2026-10-21',
-      },
-      'qwen3.5-plus':       { cacheHit: 0, cacheMiss: 0.80, output: 4.80 },
-      'qwen3.5-flash':      { cacheHit: 0, cacheMiss: 0.20, output: 2.00 },
-      'qwen-long':          { cacheHit: 0, cacheMiss: 0.50, output: 2.00 },
-    },
-    aliases: {
-      'deepseek-v4.1-flash-1017': 'deepseek-v4.1-flash',
-      'deepseek-v4.1-flash-1017-1m': 'deepseek-v4.1-flash',
-    },
-    matchPattern: /deepseek|qwen|bailian|dashscope/i,
-  },
-  // ── DeepSeek official API ─────────────────────────────────
-  // Deliberately separate from Bailian: the two channels use different peak
-  // windows and, for v4-pro, different prices. A bare `deepseek-v4-pro` name is
-  // treated as the official API; Bailian's dated snapshots (`-0813`, `-0731`,
-  // `-1017`) carry Bailian's own prices.
-  {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    nativeCurrency: 'CNY',
-    models: {
-      'deepseek-flash': {
-        cacheHit: 0.04, cacheMiss: 2.0, output: 8.0,
-        offPeak: { cacheHit: 0.02, cacheMiss: 1.0, output: 4.0 },
-        verified: 'deepseek-official-2026-10-21',
-      },
-      'deepseek-v4-pro': {
-        cacheHit: 0.30, cacheMiss: 9.0, output: 27.0,
-        offPeak: { cacheHit: 0.15, cacheMiss: 4.5, output: 13.5 },
-        verified: 'deepseek-official-2026-10-21',
-      },
-    },
-    matchPattern: /deepseek/i,
-  },
-  // ── Anthropic ─────────────────────────────────────────────
-  {
-    id: 'anthropic',
-    name: 'Anthropic',
-    nativeCurrency: 'USD',
-    models: {
-      'claude-fable-5-1':   { cacheHit: 1.00, cacheMiss: 10.00, output: 50.00, cacheWrite: 12.50 },
-      'claude-fable-5':     { cacheHit: 1.00, cacheMiss: 10.00, output: 50.00, cacheWrite: 12.50 },
-      'claude-opus-5-5':    { cacheHit: 0.40, cacheMiss: 4.00,  output: 20.00, cacheWrite: 5.00 },
-      'claude-opus-5':      { cacheHit: 0.50, cacheMiss: 5.00,  output: 25.00, cacheWrite: 6.25 },
-      'claude-sonnet-5-5':  { cacheHit: 0.20, cacheMiss: 2.00,  output: 10.00, cacheWrite: 2.50 },
-      'claude-sonnet-5':    { cacheHit: 0.20, cacheMiss: 2.00,  output: 10.00, cacheWrite: 2.50 },
-      'claude-haiku-5-5':   { cacheHit: 0.01, cacheMiss: 0.10,  output: 0.50,  cacheWrite: 0.125 },
-      'claude-opus-4-8':    { cacheHit: 1.50, cacheMiss: 15.00, output: 75.00, cacheWrite: 18.75 },
-      'claude-sonnet-4-6':  { cacheHit: 0.60, cacheMiss: 6.00,  output: 30.00, cacheWrite: 7.50 },
-      'claude-haiku-4-5':   { cacheHit: 0.15, cacheMiss: 1.50,  output: 7.50,  cacheWrite: 1.875 },
-    },
-    matchPattern: /claude|anthropic/i,
-  },
-  // ── OpenAI ────────────────────────────────────────────────
-  {
-    id: 'openai',
-    name: 'OpenAI',
-    nativeCurrency: 'USD',
-    models: {
-      'gpt-6.1-sol':        { cacheHit: 0.20, cacheMiss: 2.00,  output: 10.00, verified: 'openrouter-2026-10-21' },
-      'gpt-6-sol':          { cacheHit: 0.20, cacheMiss: 2.00,  output: 10.00, verified: 'openrouter-2026-10-21' },
-      'gpt-6-astra':        { cacheHit: 1.00, cacheMiss: 10.00, output: 50.00, verified: 'openrouter-2026-10-21' },
-      'gpt-6-luna':         { cacheHit: 0.01, cacheMiss: 0.10,  output: 0.50,  verified: 'openrouter-2026-10-21' },
-      'gpt-5.6-terra':      { cacheHit: 0.20, cacheMiss: 2.00,  output: 12.00, verified: 'openrouter-2026-10-21' },
-      'gpt-5.6-sol':        { cacheHit: 0.40, cacheMiss: 4.00,  output: 20.00, verified: 'openrouter-2026-10-21' },
-      'gpt-5.6-luna':       { cacheHit: 0.02, cacheMiss: 0.20,  output: 1.20,  verified: 'openrouter-2026-10-21' },
-      'gpt-5.5':            { cacheHit: 0.50, cacheMiss: 5.00,  output: 30.00 },
-      'gpt-5.5-pro':        { cacheHit: 3.00, cacheMiss: 30.00, output: 180.00 },
-      'gpt-4o':             { cacheHit: 1.25, cacheMiss: 2.50,  output: 10.00 },
-      'gpt-4o-mini':        { cacheHit: 0.075, cacheMiss: 0.15, output: 0.60 },
-      'gpt-4.1':            { cacheHit: 1.25, cacheMiss: 2.50,  output: 10.00 },
-    },
-    matchPattern: /gpt|o1|o3|o4|openai/i,
-  },
-  // ── Google Gemini ─────────────────────────────────────────
-  {
-    id: 'google',
-    name: 'Google',
-    nativeCurrency: 'USD',
-    models: {
-      'gemini-2.5-pro':     { cacheHit: 0, cacheMiss: 1.25, output: 10.00 },
-      'gemini-2.5-flash':   { cacheHit: 0, cacheMiss: 0.15, output: 0.60 },
-    },
-    matchPattern: /gemini/i,
-  },
-  // ── Moonshot Kimi ─────────────────────────────────────────
-  {
-    id: 'moonshot',
-    name: 'Moonshot Kimi',
-    nativeCurrency: 'USD',
-    models: {
-      'kimi-k2.5':          { cacheHit: 0.10, cacheMiss: 0.60, output: 3.00 },
-      'kimi-k2.6':          { cacheHit: 0.16, cacheMiss: 0.95, output: 4.00 },
-    },
-    matchPattern: /kimi|moonshot/i,
-  },
-  // ── Zhipu GLM (智谱) ─────────────────────────────────────
-  {
-    id: 'zhipu',
-    name: 'Zhipu GLM',
-    nativeCurrency: 'CNY',
-    models: {
-      'glm-4.7':            { cacheHit: 0, cacheMiss: 2.00, output: 16.00 },
-      'glm-5':              { cacheHit: 0, cacheMiss: 4.00, output: 18.00 },
-    },
-    matchPattern: /glm|zhipu/i,
-  },
-  // ── ByteDance Doubao (字节豆包) ───────────────────────────
-  {
-    id: 'bytedance',
-    name: 'ByteDance Doubao',
-    nativeCurrency: 'CNY',
-    models: {
-      'doubao-seed-1.8':    { cacheHit: 0, cacheMiss: 0.80, output: 2.00 },
-      'doubao-seed-2.0-pro': { cacheHit: 0, cacheMiss: 3.20, output: 16.00 },
-    },
-    matchPattern: /doubao/i,
-  },
-  // ── Baidu Ernie (百度文心) ────────────────────────────────
-  {
-    id: 'baidu',
-    name: 'Baidu Ernie',
-    nativeCurrency: 'CNY',
-    models: {
-      'ernie-4.5-turbo':    { cacheHit: 0.20, cacheMiss: 0.80, output: 3.20 },
-      'ernie-5.1':          { cacheHit: 0, cacheMiss: 4.00, output: 18.00 },
-    },
-    matchPattern: /ernie/i,
-  },
-  // ── xAI Grok ──────────────────────────────────────────────
-  {
-    id: 'xai',
-    name: 'xAI Grok',
-    nativeCurrency: 'USD',
-    models: {
-      'grok-4':             { cacheHit: 0, cacheMiss: 2.00, output: 8.00 },
-    },
-    matchPattern: /grok/i,
-  },
-  // ── Mistral ───────────────────────────────────────────────
-  {
-    id: 'mistral',
-    name: 'Mistral',
-    nativeCurrency: 'USD',
-    models: {
-      'mistral-large':      { cacheHit: 0, cacheMiss: 2.00, output: 6.00 },
-      'mistral-small':      { cacheHit: 0, cacheMiss: 0.20, output: 0.60 },
-    },
-    matchPattern: /mistral/i,
-  },
-];
-
-export const BUILTIN_CATALOG: PricingCatalog = {
-  schemaVersion: 2,
-  updatedAt: '2026-10-21',
-  source: 'builtin',
-  providers: PROVIDERS,
-  aliases: {},
-};
 
 // ═══════════════════════════════════════════════════════════════
 // Exchange rates: 1 USD = X units of target currency
@@ -424,7 +240,7 @@ interface IndexedModel {
   pricing: ModelPricing;
 }
 
-let activeCatalog: PricingCatalog = BUILTIN_CATALOG;
+let activeCatalog: PricingCatalog = { schemaVersion: 2, source: 'none', providers: [] };
 let modelIndex = new Map<string, IndexedModel>();
 let aliasIndex = new Map<string, string>();
 let prefixKeys: string[] = [];
@@ -463,15 +279,54 @@ function rebuildIndex(): void {
     .sort((a, b) => b.length - a.length);
 }
 
-/** Replace the active catalog (bundled pricing.json or a validated remote update). */
+type PricingCatalogListener = (catalog: PricingCatalog) => void;
+const catalogListeners = new Set<PricingCatalogListener>();
+
+/**
+ * Subscribe to real catalog changes (models, prices, aliases or holidays).
+ * Re-applying an identical catalog does NOT notify, so the daily refresh does
+ * not trigger a needless re-price. Returns a disposable handle like a VS Code
+ * subscription.
+ */
+export function onPricingCatalogChange(listener: PricingCatalogListener): { dispose(): void } {
+  catalogListeners.add(listener);
+  return { dispose: () => { catalogListeners.delete(listener); } };
+}
+
+/** True once a remote or cached catalog has been applied. */
+export function hasPricingCatalog(): boolean {
+  return activeCatalog.providers.length > 0;
+}
+
+function catalogFingerprint(catalog: PricingCatalog): string {
+  // RegExp match patterns serialise to {} — harmless: equal catalogs always
+  // produce equal strings, which is all the change check needs.
+  return JSON.stringify({
+    providers: catalog.providers,
+    aliases: catalog.aliases,
+    holidays: catalog.holidays,
+  });
+}
+
+/** Replace the active catalog (validated remote update or local cache). */
 export function setPricingCatalog(catalog: PricingCatalog): boolean {
   const sanitized = sanitizeCatalog(catalog);
   if (!sanitized) {
     console.warn('[TokenMonitor] Pricing catalog rejected: no usable providers');
     return false;
   }
+  const before = catalogFingerprint(activeCatalog);
   activeCatalog = sanitized;
   rebuildIndex();
+  if (catalogFingerprint(activeCatalog) !== before) {
+    for (const listener of Array.from(catalogListeners)) {
+      try {
+        listener(sanitized);
+      } catch (err) {
+        console.warn('[TokenMonitor] Pricing catalog listener failed:', err);
+      }
+    }
+  }
   return true;
 }
 
@@ -486,7 +341,16 @@ export function getPricingUpdatedAt(): string | undefined {
 // Legacy API kept for compatibility with pricing-fetcher / older callers.
 export function setCustomProviders(providers: ProviderMeta[] | null): void {
   if (!providers || providers.length === 0) {
-    setPricingCatalog(BUILTIN_CATALOG);
+    // There is no built-in table any more: clearing the catalog leaves every
+    // model unknown until a remote or cached catalog is applied.
+    const hadCatalog = hasPricingCatalog();
+    activeCatalog = { schemaVersion: 2, source: 'none', providers: [] };
+    rebuildIndex();
+    if (hadCatalog) {
+      for (const listener of Array.from(catalogListeners)) {
+        try { listener(activeCatalog); } catch (err) { console.warn('[TokenMonitor] Pricing catalog listener failed:', err); }
+      }
+    }
     return;
   }
   if (!setPricingCatalog({ schemaVersion: 2, providers })) {
@@ -498,7 +362,8 @@ export function getCustomProviders(): ProviderMeta[] | null {
   return activeCatalog.providers;
 }
 
-// Build the index for the built-in table on module load.
+// The catalog starts empty; the extension applies the cached/remote catalog
+// at activation. With no catalog, resolvePricing() returns null (unknown price).
 rebuildIndex();
 
 // ═══════════════════════════════════════════════════════════════

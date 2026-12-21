@@ -35,6 +35,9 @@ export function getConfig(): ExtensionConfig {
 
     showModelName:    cfg.get<boolean>('statusBar.showModelName', false),
     compactMode:      cfg.get<boolean>('statusBar.compactMode', false),
+    showSpeed:        cfg.get<boolean>('statusBar.showSpeed', true),
+    showContext:      cfg.get<boolean>('statusBar.showContext', true),
+    contextWindowTokens: cfg.get<number>('contextWindowTokens', 0),
 
     budgetWarning: cfg.get<number>('budgetWarning', 0),
     pollIntervalMs: cfg.get<number>('pollIntervalMs', 2000),

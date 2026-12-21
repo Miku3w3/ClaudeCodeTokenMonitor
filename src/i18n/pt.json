@@ -69,5 +69,22 @@
   "panel.aggregate.noSessions": "Nenhuma sessão histórica",
   "tooltip.lastModel": "Modelo da última mensagem",
   "statusBar.turnAiTime": "Tempo IA",
-  "tooltip.turnAiTime": "Tempo IA do turno"
+  "statusBar.turnAvgSpeed": "Turno {0}",
+  "tooltip.turnAiTime": "Tempo IA do turno",
+  "tooltip.turnAvgSpeed": "Velocidade média do turno",
+  "tooltip.sessionAvgSpeed": "Velocidade média da sessão",
+  "panel.turnAvgSpeed": "Média do turno",
+  "panel.sessionAvgSpeed": "Média da sessão",
+  "panel.avgSpeed": "Velocidade média",
+  "panel.contextWindow": "Janela de contexto",
+  "panel.contextRemaining": "Restante",
+  "tooltip.contextWindow": "Janela de contexto",
+  "tooltip.contextUsed": "Usado",
+  "tooltip.contextRemaining": "Restante",
+  "tooltip.contextSource": "Origem da janela",
+  "context.source.override": "Configuração manual",
+  "context.source.model1m": "Modelo [1m]",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "Padrão do modelo",
+  "context.source.default": "Padrão"
 }

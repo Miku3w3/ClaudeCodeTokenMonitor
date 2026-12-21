@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2026-12-21
+
+### Added
+
+- **Output speed (token/s).** Every completed response gets an exact speed: `output_tokens ÷ generation time`. Generation time starts when the first content block begins streaming (reconstructed from the response's first snapshot line — `timestamp − thinkingDurationMs`, or `toolInputStreamMs` for tool-use-first responses) and ends at the final snapshot, so the network/prefill wait for the first token is excluded; responses whose first block has no duration field fall back to the older request-start timing. The status bar shows the most recent completed turn's average (`⚡ Turn 150 token/s`): while a turn is still running the previous completed turn's average stays on screen and is replaced the moment the running turn finishes. The tooltip and dashboard show the turn average and session average, and every model card (model breakdown, by-model view, aggregated view) shows that model's session average. In-progress responses are never estimated — their partial snapshots carry 0 or 1 tokens anyway. New setting: `statusBar.showSpeed` (default `true`).
+- **Context-window usage.** Used tokens are the final main-agent snapshot's `input + cache_read + cache_creation + output` (identical to Claude Code's own `/compact` pre-tokens). The window size resolves `[1m]` model names to 1M, otherwise `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from Claude settings/env, then official model defaults (1M / 200K); `contextWindowTokens` overrides it manually. Shown in the status bar (`🧠 438K/1.0M (43.8%)`, yellow at 80% and red at 90%), as a progress bar and card at the top of the dashboard (live and historical sessions), in the tooltip (used / total / percent / remaining / window source) and as `context` in `current-session.json`. A `/compact` boundary refreshes the display immediately from `compactMetadata.postTokens`. New setting: `statusBar.showContext` (default `true`).
+- **Real-time AI time.** Turn AI time now ticks while a response streams, counting generation time only: it pauses while waiting for the first token, jumps when a content block lands, then updates every half second from the newest snapshot and settles on the exact value when the response finishes. Shown in the status bar, tooltip and dashboard.
+- `current-session.json` gains `outputSpeed: { turnAverage, sessionAverage }` and `context`.
+- New tests for the speed helpers, the context-window logic, the pricing catalog and the pricing fetcher. **151 tests pass.**
+
+### Changed
+
+- **Pricing is remote-only with a local cache.** The bundled `pricing.json` and the hardcoded provider catalog are gone (a bundled snapshot is stale before it ships), together with the abandoned GitHub/jsdelivr mirrors. Prices come from the daily-updated catalog on Aliyun OSS; the last successfully fetched catalog and exchange rates are cached in `~/.claude/token-monitor/pricing-cache.json` and loaded synchronously at startup before the first render, so an offline run keeps pricing with the most recent data it fetched. A catalog refresh re-prices the session index once and resets the live replay. Until a catalog or cache exists, costs are shown as unknown (`—`).
+- The status bar no longer shows a "Generating X.Xs" placeholder; the live values stay on screen and update in place.
+- Settings descriptions updated (`statusBar.showSpeed`, `pricing.updateUrl`, `customModels`) to match the new behavior.
+
+### Fixed
+
+- `<synthetic>` API-error placeholder lines are ignored everywhere (live view, replay, session index) — they no longer count as messages, overwrite the model name or make costs show `?`. The session index version is bumped to v6, forcing one clean rebuild.
+- Pricing fetch: each rate-fetch attempt has its own timeout budget (a slow first source no longer starves the proxy retry), SOCKS/HTTP/TLS tunnels honour their timeouts (a missing socket timeout listener could hang a refresh), and **Force Refresh Pricing Data** reports the actual outcome (remote host + catalog date + rate source, cache only, or no catalog).
+- Live and replay timing now agree, and subagent user lines no longer split turns during replay.
+- Fixed a startup race where pricing loaded after the first session scan, so costs were computed with the previous catalog and triggered repeated full rescans.
+- Tooltip / panel wording cleaned up across all 11 languages; rendering tests extended.
+
+---
+
 ## [1.3.5] - 2026-10-25
 
 ### Fixed
@@ -236,6 +262,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.4.0]: https://github.com/Miku3w3/ClaudeCodeTokenMonitor/compare/v1.3.5...v1.4.0
 [1.3.5]: https://github.com/Miku3w3/ClaudeCodeTokenMonitor/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/Miku3w3/ClaudeCodeTokenMonitor/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/Miku3w3/ClaudeCodeTokenMonitor/compare/v1.3.2...v1.3.3

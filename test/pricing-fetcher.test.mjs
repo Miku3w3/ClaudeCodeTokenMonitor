@@ -1,7 +1,7 @@
 /**
- * Pricing fetch contract: the OSS catalog is the primary source, redirects are
- * followed, and every failure mode resolves to null so the next mirror gets a
- * chance instead of the whole refresh aborting.
+ * Pricing fetch contract: the OSS catalog is the single remote source (no
+ * bundled table, no GitHub mirrors), redirects are followed, and every failure
+ * mode resolves to null instead of aborting the whole refresh.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +23,7 @@ Module._load = function (request) {
   }
   return originalLoad.apply(this, arguments);
 };
-const { fetchDirect, isUsableCatalog, PROVIDER_URLS, OSS_PRICING_URL } =
+const { fetchDirect, fetchRatesFromAPI, isUsableCatalog, PROVIDER_URLS, OSS_PRICING_URL, loadCachedPricing } =
   require('../out/model/pricing-fetcher.js');
 Module._load = originalLoad;
 
@@ -41,13 +41,48 @@ async function stopServer(server) {
   await new Promise((resolve) => server.close(resolve));
 }
 
-test('the OSS catalog is the first source and every fallback is https', () => {
-  assert.equal(PROVIDER_URLS[0], OSS_PRICING_URL);
+test('the remote catalog has a single HTTPS OSS source (no bundled or mirror fallbacks)', () => {
+  assert.deepEqual(PROVIDER_URLS, [OSS_PRICING_URL]);
   assert.match(OSS_PRICING_URL, /^https:\/\/cctm-pricing\.oss-cn-shenzhen\.aliyuncs\.com\/pricing\.json$/);
-  for (const url of PROVIDER_URLS) {
-    assert.match(url, /^https:\/\//, `source must use TLS: ${url}`);
+});
+
+test('loadCachedPricing applies the last good catalog and rates synchronously', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cctm-cache-'));
+  const oldUserProfile = process.env.USERPROFILE;
+  const oldHome = process.env.HOME;
+  process.env.USERPROFILE = tmp;
+  process.env.HOME = tmp;
+  try {
+    const pricing = require('../out/model/pricing.js');
+    assert.equal(loadCachedPricing(), false, 'no cache yet → nothing to load');
+    assert.equal(pricing.hasPricingCatalog(), false);
+    assert.equal(pricing.resolvePricing('deepseek-v4.1-flash'), null, 'no catalog → unknown pricing');
+
+    const dir = path.join(tmp, '.claude', 'token-monitor');
+    fs.mkdirSync(dir, { recursive: true });
+    const fixture = JSON.parse(
+      fs.readFileSync(new URL('./fixtures/pricing.catalog.json', import.meta.url), 'utf-8')
+    );
+    fs.writeFileSync(path.join(dir, 'pricing-cache.json'), JSON.stringify({
+      ...fixture,
+      rates: { USD: 1, CNY: 7.1 },
+      ratesUpdatedAt: 1_700_000_000_000,
+      source: 'https://example.test/pricing.json',
+    }));
+
+    assert.equal(loadCachedPricing(), true);
+    assert.equal(pricing.hasPricingCatalog(), true);
+    assert.ok(pricing.resolvePricing('deepseek-v4.1-flash'));
+    assert.equal(pricing.getRatesSource(), 'cache');
+    assert.equal(pricing.getRatesUpdatedAt(), 1_700_000_000_000);
+    assert.equal(pricing.convertCurrency(1, 'USD', 'CNY'), 7.1);
+  } finally {
+    process.env.USERPROFILE = oldUserProfile;
+    process.env.HOME = oldHome;
   }
-  assert.equal(new Set(PROVIDER_URLS).size, PROVIDER_URLS.length, 'no duplicate sources');
 });
 
 test('fetchDirect returns parsed JSON and follows relative redirects', async () => {
@@ -134,4 +169,33 @@ test('isUsableCatalog only trusts a complete v2 catalog', () => {
     providers: [{ id: 'p', models: { m: { cacheHit: 0, cacheMiss: 0, output: 0 } } }],
   };
   assert.equal(isUsableCatalog(zeroed, 1), false, 'all-zero prices are not usable');
+});
+
+test('fetchRatesFromAPI charges a failed proxy retry once, not the direct wait twice', async () => {
+  const { server, base } = await startServer((req, res) => {
+    if (req.url === '/slow') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('rate limited');
+      }, 500);
+      return;
+    }
+    if (req.url === '/fast') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result: 'success', base_code: 'USD', rates: { USD: 1, CNY: 7.2 } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    // 1500ms budget: two 500ms non-JSON responses on the first source (direct
+    // + plain-HTTP proxy retry) leave ~500ms for the second source. With the
+    // old double subtraction the budget went negative and /fast was skipped.
+    const rates = await fetchRatesFromAPI(1500, 'http://127.0.0.1:1', [`${base}/slow`, `${base}/fast`]);
+    assert.ok(rates, 'the second rate source must still be tried');
+    assert.equal(rates.CNY, 7.2);
+  } finally {
+    await stopServer(server);
+  }
 });

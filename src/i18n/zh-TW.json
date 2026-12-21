@@ -69,5 +69,22 @@
   "tooltip.lastModel": "上一條訊息模型",
   "panel.turnAiTime": "本輪AI耗時",
   "statusBar.turnAiTime": "AI耗時",
-  "tooltip.turnAiTime": "本輪AI耗時"
+  "statusBar.turnAvgSpeed": "本輪 {0}",
+  "tooltip.turnAiTime": "本輪AI耗時",
+  "tooltip.turnAvgSpeed": "本輪均速",
+  "tooltip.sessionAvgSpeed": "工作階段均速",
+  "panel.turnAvgSpeed": "本輪均速",
+  "panel.sessionAvgSpeed": "工作階段均速",
+  "panel.avgSpeed": "平均速度",
+  "panel.contextWindow": "上下文視窗",
+  "panel.contextRemaining": "剩餘",
+  "tooltip.contextWindow": "上下文視窗",
+  "tooltip.contextUsed": "已用",
+  "tooltip.contextRemaining": "剩餘",
+  "tooltip.contextSource": "視窗來源",
+  "context.source.override": "手動設定",
+  "context.source.model1m": "[1m] 模型",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "模型預設",
+  "context.source.default": "預設"
 }

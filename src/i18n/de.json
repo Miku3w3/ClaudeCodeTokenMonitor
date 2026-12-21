@@ -69,5 +69,22 @@
   "panel.aggregate.noSessions": "Keine vergangenen Sitzungen",
   "tooltip.lastModel": "Letztes Nachrichtenmodell",
   "statusBar.turnAiTime": "KI-Zeit",
-  "tooltip.turnAiTime": "KI-Zeit der Runde"
+  "statusBar.turnAvgSpeed": "Zug {0}",
+  "tooltip.turnAiTime": "KI-Zeit der Runde",
+  "tooltip.turnAvgSpeed": "Durchschnittsgeschwindigkeit (Zug)",
+  "tooltip.sessionAvgSpeed": "Durchschnittsgeschwindigkeit (Sitzung)",
+  "panel.turnAvgSpeed": "Zug-Durchschnitt",
+  "panel.sessionAvgSpeed": "Sitzungsschnitt",
+  "panel.avgSpeed": "Durchschnittsgeschwindigkeit",
+  "panel.contextWindow": "Kontextfenster",
+  "panel.contextRemaining": "Verbleibend",
+  "tooltip.contextWindow": "Kontextfenster",
+  "tooltip.contextUsed": "Verwendet",
+  "tooltip.contextRemaining": "Verbleibend",
+  "tooltip.contextSource": "Fensterquelle",
+  "context.source.override": "Manuelle Einstellung",
+  "context.source.model1m": "[1m]-Modell",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "Modellstandard",
+  "context.source.default": "Standard"
 }

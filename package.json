@@ -1,8 +1,8 @@
 {
   "name": "claude-code-token-monitor",
   "displayName": "Claude Code Token Monitor",
-  "description": "Track Claude Code token usage and cost in real time — per message, per turn and across every session. 11 providers and 180 models with peak/off-peak pricing, subagent breakdown, 11 languages, works offline.",
-  "version": "1.3.5",
+  "description": "Track Claude Code token usage and cost in real time — per message, per turn and across every session. Daily-updated multi-provider pricing, output speed (token/s), context-window usage, subagent breakdown, 11 languages.",
+  "version": "1.4.0",
   "publisher": "miku3w3",
   "icon": "icon.png",
   "license": "MIT",
@@ -165,7 +165,7 @@
         "claudeTokenMonitor.customModels": {
           "type": "array",
           "default": [],
-          "description": "Custom model pricing entries for providers not built-in.",
+          "description": "Custom model pricing entries for models not in the catalog.",
           "items": {
             "type": "object",
             "properties": {
@@ -206,6 +206,22 @@
           "default": false,
           "description": "Compact status bar: show only session title + cumulative tokens + cost."
         },
+        "claudeTokenMonitor.statusBar.showSpeed": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the turn's average output speed (tokens per second) in the status bar. While a turn is running, the previous completed turn's average stays visible."
+        },
+        "claudeTokenMonitor.statusBar.showContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show context-window usage (used / total tokens and percentage) in the status bar. Colors the status bar yellow at 80% and red at 90%."
+        },
+        "claudeTokenMonitor.contextWindowTokens": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Manual context window size in tokens. 0 = automatic: [1m] models use 1M; other models use CLAUDE_CODE_MAX_CONTEXT_TOKENS (from Claude settings or env), then model defaults (200K)."
+        },
         "claudeTokenMonitor.followActiveTab": {
           "type": "boolean",
           "default": true,
@@ -224,7 +240,7 @@
         "claudeTokenMonitor.pricing.updateUrl": {
           "type": "string",
           "default": "",
-          "description": "Custom URL for pricing updates. Leave empty to use the default source (Aliyun OSS, with GitHub mirrors as fallback)."
+          "description": "Custom URL for pricing updates. Leave empty to use the default source (the Aliyun OSS catalog)."
         },
         "claudeTokenMonitor.pollIntervalMs": {
           "type": "number",

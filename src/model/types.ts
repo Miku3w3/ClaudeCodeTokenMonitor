@@ -26,6 +26,12 @@ export interface ExtensionConfig {
   customModels: CustomModelConfig[];
   showModelName: boolean;
   compactMode: boolean;
+  /** Show the latest response's output speed in the status bar. */
+  showSpeed: boolean;
+  /** Show the context-window usage in the status bar. */
+  showContext: boolean;
+  /** Manual context window size override (tokens); 0 = detect automatically. */
+  contextWindowTokens: number;
   budgetWarning: number;
   pollIntervalMs: number;
   pricingUpdateUrl: string;
@@ -55,7 +61,7 @@ export interface TokenUsage {
 
 /** Parsed single line from JSONL transcript */
 export interface ParsedEvent {
-  type: 'user' | 'assistant' | 'ai-title' | 'tool_result' | 'other';
+  type: 'user' | 'assistant' | 'ai-title' | 'tool_result' | 'compact' | 'other';
   timestamp: string;
   uuid: string;
   sessionId: string;
@@ -75,6 +81,18 @@ export interface ParsedEvent {
   usage?: TokenUsage;
   /** For assistant events: the model name */
   model?: string;
+  /** For assistant events: model name as requested (keeps the `[1m]` suffix) */
+  requestedModel?: string;
+  /** For assistant events: `message.stop_reason` (present only on the final snapshot) */
+  stopReason?: string;
+  /**
+   * For assistant events: epoch ms when this line's content block started
+   * streaming (`timestamp − thinkingDurationMs` or `− toolInputStreamMs`).
+   * Only the first line of a response tells when generation really began.
+   */
+  blockStartTs?: number;
+  /** For `compact` events: compactMetadata.postTokens after /compact */
+  compactPostTokens?: number;
   /** For ai-title events: the conversation title */
   title?: string;
 }
@@ -91,6 +109,8 @@ export interface PerMessageStats {
   cacheReadTokens: number;
   cacheCreationTokens: number;
   model: string;
+  /** Model name as requested by Claude Code (keeps the `[1m]` suffix) */
+  requestedModel?: string;
   /** Cost in CNY (converted at calculation time) */
   costCNY: number;
   /** Cost in the provider's native currency */
@@ -101,8 +121,15 @@ export interface PerMessageStats {
   costKnown?: boolean;
   /** Cost converted to the user's display currency (filled in before sending to the webview) */
   costDisplay?: number;
-  /** Wall-clock delta (ms) from preceding event to this assistant response */
+  /**
+   * Generation time (ms): from the first content block's stream start to this
+   * snapshot (final snapshot for a finished response), excluding the wait for
+   * the first token. Falls back to request start → snapshot when the first
+   * block carries no duration field.
+   */
   thinkingTimeMs: number | null;
+  /** `message.stop_reason` of the final snapshot; missing while a response is still streaming */
+  stopReason?: string;
   /** Accumulated AI working time (ms) within the current turn up to this message */
   turnAiTimeMs?: number;
   /** Where this message came from: the main transcript or a subagent transcript */
@@ -188,6 +215,20 @@ export interface ClaudeReadableData {
     timestamp: string;
     thinkingTimeMs: number | null;
   } | null;
+  /** Average output speed summary in tokens per second */
+  outputSpeed?: {
+    turnAverage: number | null;
+    sessionAverage: number | null;
+  };
+  /** Current context-window usage (main agent), null when not computable */
+  context?: {
+    usedTokens: number;
+    totalTokens: number;
+    percent: number;
+    remainingTokens: number;
+    model: string;
+    source: string;
+  } | null;
   updatedAt: string;
 }
 
@@ -226,7 +267,7 @@ export interface ProviderMeta {
   aliases?: Record<string, string>;
 }
 
-/** Pricing catalog loaded from bundled pricing.json or a remote update */
+/** Pricing catalog loaded from the remote catalog or its local cache */
 export interface PricingCatalog {
   schemaVersion: number;
   updatedAt?: string;
@@ -308,6 +349,8 @@ export interface ModelStatEntry {
   cacheHits: number;
   cacheMiss: number;
   outputTokens: number;
+  /** Session average output speed for this model (tokens/second), or null when unknown */
+  outputSpeed?: number | null;
 }
 
 /** Message from webview to extension requesting filtered data */

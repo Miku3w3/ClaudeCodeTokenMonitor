@@ -69,5 +69,22 @@
   "budget.warningBody": "Cumulative cost exceeded {0}",
   "panel.turnAiTime": "Turn AI time",
   "statusBar.turnAiTime": "AI time",
-  "tooltip.turnAiTime": "Turn AI time"
+  "statusBar.turnAvgSpeed": "Turn {0}",
+  "tooltip.turnAiTime": "Turn AI time",
+  "tooltip.turnAvgSpeed": "Turn average speed",
+  "tooltip.sessionAvgSpeed": "Session average speed",
+  "panel.turnAvgSpeed": "Turn avg",
+  "panel.sessionAvgSpeed": "Session avg",
+  "panel.avgSpeed": "Avg speed",
+  "panel.contextWindow": "Context window",
+  "panel.contextRemaining": "Remaining",
+  "tooltip.contextWindow": "Context window",
+  "tooltip.contextUsed": "Used",
+  "tooltip.contextRemaining": "Remaining",
+  "tooltip.contextSource": "Window source",
+  "context.source.override": "Manual setting",
+  "context.source.model1m": "[1m] model",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "Model default",
+  "context.source.default": "Default"
 }

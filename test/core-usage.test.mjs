@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -13,6 +14,13 @@ const {
 const { JsonlLineBuffer } = require('../out/core/lineBuffer.js');
 const { replayTranscriptLines } = require('../out/core/replay.js');
 const pricing = require('../out/model/pricing.js');
+
+// There is no built-in price table any more; unit tests load a fixture that
+// mirrors the published catalog shape.
+const TEST_CATALOG = JSON.parse(
+  fs.readFileSync(new URL('./fixtures/pricing.catalog.json', import.meta.url), 'utf-8')
+);
+pricing.setPricingCatalog(TEST_CATALOG);
 
 function userLine(timestamp, text = 'hello') {
   return JSON.stringify({
@@ -198,7 +206,7 @@ test('catalog sanitizer accepts the published nested schema', () => {
   assert.equal(pricing.resolvePricing('error'), null);
 
   // Restore for other tests
-  pricing.setPricingCatalog(pricing.BUILTIN_CATALOG);
+  pricing.setPricingCatalog(TEST_CATALOG);
   assert.ok(pricing.resolvePricing('deepseek-v4.1-flash'));
 });
 

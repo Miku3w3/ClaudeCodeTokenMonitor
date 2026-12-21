@@ -22,6 +22,16 @@ export function finiteNumber(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/**
+ * True for Claude Code's `<synthetic>` assistant lines: API errors and local
+ * notices ("No response requested.", "Connection lost mid-response"). They are
+ * not model responses — zero tokens, no real model — so every parser must drop
+ * them instead of counting them as messages or marking pricing as unknown.
+ */
+export function isSyntheticModel(model: unknown): boolean {
+  return String(model ?? '').trim().toLowerCase() === '<synthetic>';
+}
+
 /** Normalize a raw `message.usage` object from a transcript line. */
 export function normalizeUsage(raw: any): NormalizedUsage {
   return {
@@ -53,6 +63,14 @@ export function isBetterSnapshot(candidate: NormalizedUsage, current: Normalized
   const currentCache = current.cacheReadTokens + current.cacheCreationTokens;
   if (candidateCache !== currentCache) return candidateCache > currentCache;
   return false;
+}
+
+/** True when two snapshots carry the same token counts. */
+export function sameUsage(a: NormalizedUsage, b: NormalizedUsage): boolean {
+  return a.inputTokens === b.inputTokens
+    && a.cacheReadTokens === b.cacheReadTokens
+    && a.cacheCreationTokens === b.cacheCreationTokens
+    && a.outputTokens === b.outputTokens;
 }
 
 /**

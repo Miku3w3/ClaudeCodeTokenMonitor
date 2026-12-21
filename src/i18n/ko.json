@@ -69,5 +69,22 @@
   "tooltip.lastModel": "마지막 메시지 모델",
   "panel.turnAiTime": "턴 AI 시간",
   "statusBar.turnAiTime": "AI 시간",
-  "tooltip.turnAiTime": "턴 AI 시간"
+  "statusBar.turnAvgSpeed": "이번 턴 {0}",
+  "tooltip.turnAiTime": "턴 AI 시간",
+  "tooltip.turnAvgSpeed": "턴 평균 속도",
+  "tooltip.sessionAvgSpeed": "세션 평균 속도",
+  "panel.turnAvgSpeed": "턴 평균",
+  "panel.sessionAvgSpeed": "세션 평균",
+  "panel.avgSpeed": "평균 속도",
+  "panel.contextWindow": "컨텍스트 창",
+  "panel.contextRemaining": "남음",
+  "tooltip.contextWindow": "컨텍스트 창",
+  "tooltip.contextUsed": "사용됨",
+  "tooltip.contextRemaining": "남음",
+  "tooltip.contextSource": "창 출처",
+  "context.source.override": "수동 설정",
+  "context.source.model1m": "[1m] 모델",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "모델 기본값",
+  "context.source.default": "기본값"
 }

@@ -69,5 +69,22 @@
   "tooltip.lastModel": "最後のメッセージのモデル",
   "panel.turnAiTime": "ターンAI時間",
   "statusBar.turnAiTime": "AI時間",
-  "tooltip.turnAiTime": "ターンAI時間"
+  "statusBar.turnAvgSpeed": "今回 {0}",
+  "tooltip.turnAiTime": "ターンAI時間",
+  "tooltip.turnAvgSpeed": "ターン平均速度",
+  "tooltip.sessionAvgSpeed": "セッション平均速度",
+  "panel.turnAvgSpeed": "ターン平均",
+  "panel.sessionAvgSpeed": "セッション平均",
+  "panel.avgSpeed": "平均速度",
+  "panel.contextWindow": "コンテキストウィンドウ",
+  "panel.contextRemaining": "残り",
+  "tooltip.contextWindow": "コンテキストウィンドウ",
+  "tooltip.contextUsed": "使用済み",
+  "tooltip.contextRemaining": "残り",
+  "tooltip.contextSource": "ウィンドウのソース",
+  "context.source.override": "手動設定",
+  "context.source.model1m": "[1m] モデル",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "モデルのデフォルト",
+  "context.source.default": "デフォルト"
 }

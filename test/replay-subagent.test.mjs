@@ -92,3 +92,25 @@ test('streaming snapshots inside a subagent transcript still collapse to one ent
   assert.equal(stats[0].outputTokens, 200);
   assert.equal(stats[0].source, 'subagent');
 });
+
+test('synthetic placeholder assistant lines are dropped, not counted as unknown-priced messages', () => {
+  const synthetic = JSON.stringify({
+    type: 'assistant', uuid: 'syn-1', sessionId: 's', timestamp: '2026-10-21T01:00:06.000Z',
+    message: {
+      id: 'msg-synthetic', role: 'assistant', model: '<synthetic>',
+      content: [{ type: 'text', text: 'No response requested.' }],
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  });
+  assert.equal(parseLine(synthetic), null);
+
+  const stats = replayTranscriptLines([
+    userLine('2026-10-21T01:00:00.000Z'),
+    assistantLine({ uuid: 'a1', messageId: 'm1', timestamp: '2026-10-21T01:00:05.000Z' }),
+    synthetic,
+  ]);
+  assert.equal(stats.length, 2, 'user + one assistant; the synthetic line is gone');
+  const assistants = stats.filter((s) => !s.isUserMessage);
+  assert.equal(assistants.length, 1);
+  assert.equal(assistants[0].model, 'deepseek-v4.1-flash-1017');
+});

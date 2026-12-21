@@ -2,15 +2,18 @@
  * Pricing data loader / updater.
  *
  * Sources, in order:
- *   1. bundled pricing.json (always available, works offline)
- *   2. validated remote catalog (daily-updated), tried against reachable mirrors
- *   3. last good remote cache
- *   4. built-in table in pricing.ts
+ *   1. validated remote catalog (daily-updated), published to Aliyun OSS
+ *   2. last good remote cache on disk
+ *
+ * There is deliberately NO bundled or compiled-in price table: models and
+ * prices change every few days, so a snapshot shipped inside the VSIX is stale
+ * before it is installed. Until a remote catalog or a cache is available,
+ * every model resolves to "unknown pricing" instead of a made-up number.
  *
  * The catalog is produced by a scheduled job on a private server and published
- * to Aliyun OSS, so the OSS URL comes first: it is reachable from mainland
- * China without a proxy. GitHub mirrors stay as a fallback for networks where
- * OSS is slow.
+ * to Aliyun OSS, so the OSS URL is the single remote source: it is reachable
+ * from mainland China without a proxy. Custom `pricing.updateUrl` values are
+ * still honoured by checkForUpdates().
  */
 import * as https from 'https';
 import * as http from 'http';
@@ -22,6 +25,7 @@ import { tokenMonitorDir } from '../utils/paths';
 import {
   setCustomRates,
   getRatesUpdatedAt,
+  getRatesSource,
   hasFetchedRates,
   DEFAULT_RATES,
   setPricingCatalog,
@@ -42,21 +46,15 @@ const RATE_API_URLS = [
  */
 const RATES_TIMEOUT = 6000;
 
-const REPO = 'Miku3w3/ClaudeCodeTokenMonitor';
-const RAW = `https://raw.githubusercontent.com/${REPO}/master/pricing.json`;
-
 /** Catalog published by the server job through Aliyun OSS (no filing, no proxy). */
 export const OSS_PRICING_URL = 'https://cctm-pricing.oss-cn-shenzhen.aliyuncs.com/pricing.json';
 
-export const PROVIDER_URLS = [
-  OSS_PRICING_URL,
-  `https://fastly.jsdelivr.net/gh/${REPO}@master/pricing.json`,
-  `https://gcore.jsdelivr.net/gh/${REPO}@master/pricing.json`,
-  `https://ghproxy.net/${RAW}`,
-  `https://gh-proxy.com/${RAW}`,
-  RAW,
-  `https://cdn.jsdelivr.net/gh/${REPO}@master/pricing.json`,
-];
+/**
+ * Remote sources tried in order. The old GitHub/jsdelivr mirrors are gone:
+ * they were never updated after the move to OSS and would replace a fresh
+ * cache with a months-old catalog.
+ */
+export const PROVIDER_URLS = [OSS_PRICING_URL];
 
 /**
  * Hosts that answer directly from mainland China. When a proxy is configured
@@ -150,24 +148,29 @@ export function normalizeRates(payload: any): Record<string, number> | null {
 export async function fetchRatesFromAPI(
   timeoutMs: number = FETCH_TIMEOUT,
   proxyUrl: string = '',
+  rateUrls: string[] = RATE_API_URLS,
 ): Promise<Record<string, number> | null> {
   if (timeoutMs <= 0) return null;
   const canProxy = !!proxyUrl && proxyUrl.startsWith('http');
   let remaining = timeoutMs;
 
-  for (const url of RATE_API_URLS) {
+  for (const url of rateUrls) {
     if (remaining <= 0) break;
-    const started = Date.now();
+    let attemptStart = Date.now();
     const direct = await fetchDirect(url, Math.min(remaining, RATES_TIMEOUT));
     const normalizedDirect = normalizeRates(direct);
     if (normalizedDirect) return normalizedDirect;
+    remaining -= Date.now() - attemptStart;
 
-    remaining -= Date.now() - started;
     if (canProxy && remaining > 0) {
+      // Time the proxy attempt on its own: the direct attempt was already
+      // subtracted above, and subtracting elapsed-since-the-top again used to
+      // charge the direct wait twice against the remaining budget.
+      attemptStart = Date.now();
       const viaProxy = await fetchWithProxy(url, proxyUrl, Math.min(remaining, RATES_TIMEOUT));
       const normalizedProxy = normalizeRates(viaProxy);
       if (normalizedProxy) return normalizedProxy;
-      remaining -= Date.now() - started;
+      remaining -= Date.now() - attemptStart;
     }
   }
   return null;
@@ -184,61 +187,102 @@ export interface RemotePricing {
 
 // ── Proxy tunnels (for Clash mixed-mode proxies) ─────────────────
 
-function socks5Connect(proxyHost: string, proxyPort: number, targetHost: string, targetPort: number): Promise<net.Socket> {
+function socks5Connect(
+  proxyHost: string, proxyPort: number, targetHost: string, targetPort: number,
+  timeoutMs: number = FETCH_TIMEOUT,
+): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
-    socket.setTimeout(FETCH_TIMEOUT);
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(err);
+    };
+    socket.setTimeout(Math.max(1, timeoutMs));
+    socket.once('timeout', () => fail(new Error('proxy timeout')));
     socket.connect(proxyPort, proxyHost, () => {
       socket.write(Buffer.from([0x05, 0x01, 0x00]));
       socket.once('data', (data: Buffer) => {
-        if (data[0] !== 0x05 || data[1] !== 0x00) { socket.destroy(); return reject(new Error('auth')); }
+        if (data[0] !== 0x05 || data[1] !== 0x00) { fail(new Error('auth')); return; }
         const hostBytes = Buffer.from(targetHost, 'utf-8');
         const portBuf = Buffer.alloc(2); portBuf.writeUInt16BE(targetPort, 0);
         socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBytes.length]), hostBytes, portBuf]));
         socket.once('data', (resp: Buffer) => {
-          if (resp[0] !== 0x05 || resp[1] !== 0x00) { socket.destroy(); return reject(new Error('connect')); }
-          socket.setTimeout(0); resolve(socket);
+          if (resp[0] !== 0x05 || resp[1] !== 0x00) { fail(new Error('connect')); return; }
+          if (settled) return;
+          settled = true;
+          socket.setTimeout(0);
+          resolve(socket);
         });
       });
     });
-    socket.on('error', reject);
+    socket.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
   });
 }
 
-function httpConnect(proxyHost: string, proxyPort: number, targetHost: string, targetPort: number): Promise<net.Socket> {
+function httpConnect(
+  proxyHost: string, proxyPort: number, targetHost: string, targetPort: number,
+  timeoutMs: number = FETCH_TIMEOUT,
+): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
-    socket.setTimeout(FETCH_TIMEOUT);
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(err);
+    };
+    socket.setTimeout(Math.max(1, timeoutMs));
+    socket.once('timeout', () => fail(new Error('proxy timeout')));
     socket.connect(proxyPort, proxyHost, () => {
       socket.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}\r\n\r\n`);
       socket.once('data', (data: Buffer) => {
-        if (!data.toString().includes('200')) { socket.destroy(); return reject(new Error('CONNECT')); }
-        socket.setTimeout(0); resolve(socket);
+        if (!data.toString().includes('200')) { fail(new Error('CONNECT')); return; }
+        if (settled) return;
+        settled = true;
+        socket.setTimeout(0);
+        resolve(socket);
       });
     });
-    socket.on('error', reject);
+    socket.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
   });
 }
 
-function tlsRequest(socket: net.Socket, parsed: URL): Promise<any | null> {
+function tlsRequest(socket: net.Socket, parsed: URL, timeoutMs: number = FETCH_TIMEOUT): Promise<any | null> {
   return new Promise((resolve) => {
-    const tlsSocket = tls.connect({
+    let settled = false;
+    let tlsSocket: tls.TLSSocket | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value: any | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    timer = setTimeout(() => {
+      try { tlsSocket?.destroy(); } catch { /* already gone */ }
+      finish(null);
+    }, Math.max(1, timeoutMs));
+    tlsSocket = tls.connect({
       socket,
       host: parsed.hostname,
       servername: parsed.hostname,
       rejectUnauthorized: true,
     }, () => {
-      tlsSocket.write(`GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\nHost: ${parsed.hostname}\r\nUser-Agent: CCTM/1.3.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n`);
+      if (!tlsSocket) return finish(null);
+      tlsSocket.write(`GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\nHost: ${parsed.hostname}\r\nUser-Agent: CCTM/1.4.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n`);
       let body = '';
       tlsSocket.on('data', (chunk: Buffer) => { body += chunk.toString(); });
       tlsSocket.on('end', () => {
         const json = body.split('\r\n\r\n').slice(1).join('\r\n\r\n');
-        try { resolve(JSON.parse(json)); } catch { resolve(null); }
+        try { finish(JSON.parse(json)); } catch { finish(null); }
       });
-      tlsSocket.on('error', () => resolve(null));
+      tlsSocket.on('error', () => finish(null));
     });
-    tlsSocket.on('error', () => resolve(null));
-    setTimeout(() => { tlsSocket.destroy(); resolve(null); }, FETCH_TIMEOUT);
+    tlsSocket.on('error', () => finish(null));
   });
 }
 
@@ -257,8 +301,20 @@ async function fetchWithProxy(urlStr: string, proxyUrl: string, timeoutMs: numbe
 
   const proxy = new URL(proxyUrl);
   const h = proxy.hostname, p = parseInt(proxy.port) || 7890;
-  for (const fn of [() => socks5Connect(h, p, parsed.hostname, 443), () => httpConnect(h, p, parsed.hostname, 443)]) {
-    try { const s = await fn(); const d = await tlsRequest(s, parsed); if (d) return d; } catch { /* next */ }
+  const deadline = Date.now() + timeoutMs;
+  const left = () => deadline - Date.now();
+  // One shared budget for both tunnel flavours and the TLS read, so a dead
+  // proxy cannot stretch a single caller timeout to 2–3× its value.
+  for (const connect of [socks5Connect, httpConnect]) {
+    const connectBudget = left();
+    if (connectBudget <= 0) break;
+    try {
+      const s = await connect(h, p, parsed.hostname, 443, connectBudget);
+      const readBudget = left();
+      if (readBudget <= 0) { s.destroy(); break; }
+      const d = await tlsRequest(s, parsed, readBudget);
+      if (d) return d;
+    } catch { /* next tunnel type */ }
   }
   return null;
 }
@@ -314,7 +370,7 @@ export function fetchDirect(urlStr: string, timeoutMs: number = FETCH_TIMEOUT, r
 // ── Catalog validation ───────────────────────────────────────────
 
 /**
- * A remote catalog replaces the bundled one only when it is clearly complete.
+ * A remote catalog replaces the active one only when it is clearly complete.
  * (The old updater occasionally published files whose only entry was "error";
  * accepting those would erase every price.)
  */
@@ -349,39 +405,83 @@ function combinedCatalog(remote: any): any {
   return remote;
 }
 
-/** Load the pricing.json shipped inside the VSIX (or repo root in dev). */
-export function loadBundledPricing(extensionPath: string): boolean {
-  const candidates = [
-    path.join(extensionPath, 'pricing.json'),
-    path.join(extensionPath, '..', 'pricing.json'),
-  ];
-  for (const file of candidates) {
-    try {
-      if (!fs.existsSync(file)) continue;
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
-      if (!isUsableCatalog(parsed, 3)) {
-        console.warn(`[TokenMonitor] Bundled pricing ignored (not enough providers): ${file}`);
-        continue;
-      }
-      if (applyCatalog(parsed)) {
-        console.log(`[TokenMonitor] Bundled pricing loaded: ${file} (${parsed.updatedAt || 'no date'})`);
-        return true;
-      }
-    } catch (err) {
-      console.warn(`[TokenMonitor] Failed to load bundled pricing ${file}: ${String(err)}`);
+// ── Catalog origin / cached catalog ─────────────────────────────
+
+export type CatalogOrigin = 'remote' | 'cache' | 'none';
+
+export interface PricingRefreshResult {
+  /** Where the catalog that is now in effect came from. */
+  catalog: CatalogOrigin;
+  /** URL the catalog was downloaded from (or the URL stored in the cache). */
+  source?: string;
+  /** Catalog date as published by the server. */
+  updatedAt?: string;
+  /** Exchange-rate provenance after this refresh. */
+  rates: 'remote' | 'cache' | 'builtin';
+}
+
+let activeOrigin: CatalogOrigin = 'none';
+let activeSource: string | undefined;
+let activeUpdatedAt: string | undefined;
+
+function rememberCatalog(origin: CatalogOrigin, source?: string, updatedAt?: string): void {
+  activeOrigin = origin;
+  activeSource = source;
+  activeUpdatedAt = updatedAt;
+}
+
+function currentResult(): PricingRefreshResult {
+  return {
+    catalog: activeOrigin,
+    source: activeSource,
+    updatedAt: activeUpdatedAt,
+    rates: getRatesSource(),
+  };
+}
+
+/**
+ * Load the last good remote catalog from disk synchronously, before any
+ * transcript is priced. This is the only offline source now that the bundled
+ * table is gone; without a cache every model stays "unknown pricing" until
+ * checkForUpdates() brings a catalog in.
+ */
+export function loadCachedPricing(): boolean {
+  const file = cachePath();
+  let cached: any;
+  let stat: fs.Stats;
+  try {
+    cached = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    stat = fs.statSync(file);
+  } catch (err) {
+    if ((err as any)?.code !== 'ENOENT') {
+      console.warn('[TokenMonitor] Failed to read cached pricing:', String(err));
     }
+    return false;
+  }
+
+  if (!hasFetchedRates() && cached?.rates) {
+    setCustomRates(cached.rates, Number(cached?.ratesUpdatedAt) || stat.mtimeMs, 'cache');
+  }
+  if (cached?.providers && isUsableCatalog(cached, 3) && applyCatalog(cached)) {
+    rememberCatalog(
+      'cache',
+      typeof cached?.source === 'string' ? cached.source : undefined,
+      typeof cached?.updatedAt === 'string' ? cached.updatedAt : undefined,
+    );
+    console.log(`[TokenMonitor] Cached pricing loaded (${cached.updatedAt || 'no date'})`);
+    return true;
   }
   return false;
 }
 
 // ── Public updater ───────────────────────────────────────────────
 
-export async function checkForUpdates(customUrl?: string, force = false): Promise<void> {
+export async function checkForUpdates(customUrl?: string, force = false): Promise<PricingRefreshResult> {
   const cacheFile = cachePath();
   const trimmedUrl = (customUrl || '').trim();
   if (trimmedUrl && !isHttpUrl(trimmedUrl)) {
     console.warn(`[TokenMonitor] Ignoring invalid pricing.updateUrl: ${trimmedUrl}`);
-    return;
+    return currentResult();
   }
   const sourceUrl = trimmedUrl || undefined;
   const deadline = Date.now() + TOTAL_FETCH_BUDGET;
@@ -396,7 +496,7 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
     console.log('[TokenMonitor] Exchange rates updated from API');
   }
 
-  // Catalog: check cache first, then the mirror list. A cache produced for a
+  // Catalog: check cache first, then the remote source. A cache produced for a
   // different custom URL must not win, otherwise switching updateUrl appears
   // to do nothing for 24 hours.
   if (!force) {
@@ -408,11 +508,16 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
         const catalog = combinedCatalog(cached);
         if (isUsableCatalog(catalog, sourceUrl ? 1 : 3) && applyCatalog(catalog)) {
           if (!hasFetchedRates() && cached?.rates) { setCustomRates(cached.rates, stat.mtimeMs, 'cache'); }
+          rememberCatalog(
+            'cache',
+            typeof cached?.source === 'string' ? cached.source : undefined,
+            typeof cached?.updatedAt === 'string' ? cached.updatedAt : undefined,
+          );
           // Only trust the cache when it covers exchange rates too. A cache
           // written before the catalog carried rates would otherwise pin the
           // display to the built-in table for a full day without ever asking
           // the network again; falling through lets it heal on the next run.
-          if (hasFetchedRates()) return;
+          if (hasFetchedRates()) return currentResult();
         }
       }
     } catch { /* cache missing */ }
@@ -432,8 +537,8 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
     const hasProxy = !!proxyUrl && proxyUrl.startsWith('http');
     const directFirst = prefersDirect(url);
 
-    // Proxy first for hosts that need it (GitHub mirrors); direct first for
-    // hosts that answer from mainland China (the OSS catalog).
+    // Proxy first for hosts that need it; direct first for hosts that answer
+    // from mainland China (the OSS catalog).
     if (hasProxy && !directFirst) {
       remote = await fetchWithProxy(url, proxyUrl, timeoutMs);
       if (remote) { source = url; break; }
@@ -459,6 +564,11 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
       console.warn(`[TokenMonitor] Remote pricing rejected (incomplete): ${source}`);
     } else if (applyCatalog(catalog)) {
       if (!hasFetchedRates() && remote.rates) { setCustomRates(remote.rates, Date.now(), 'remote'); }
+      rememberCatalog(
+        'remote',
+        source,
+        typeof remote.updatedAt === 'string' ? remote.updatedAt : undefined,
+      );
       console.log(`[TokenMonitor] Model pricing updated: ${source} (${remote.updatedAt || getPricingUpdatedAt() || 'no date'})`);
       try {
         fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
@@ -468,7 +578,7 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
           providers: remote.providers,
           // Persist whichever rate table is actually in effect. The OSS catalog
           // carries no rates, so without this a later offline run has nothing to
-          // restore and the UI can only fall back to the built-in table.
+          // restore and the UI can only fall back to the built-in rate table.
           rates: apiRates || remote.rates,
           ratesUpdatedAt: getRatesUpdatedAt(),
           holidays: remote.holidays,
@@ -476,11 +586,11 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
         };
         fs.writeFileSync(cacheFile, JSON.stringify(cachePayload, null, 2), 'utf-8');
       } catch { /* cache write is best effort */ }
-      return;
+      return currentResult();
     }
   }
 
-  // Fallback: cached data
+  // Fallback: cached data (any age)
   try {
     const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf-8'));
     if (!hasFetchedRates() && cached?.rates) {
@@ -488,12 +598,21 @@ export async function checkForUpdates(customUrl?: string, force = false): Promis
       setCustomRates(cached.rates, Number(cached?.ratesUpdatedAt) || stat.mtimeMs, 'cache');
     }
     if (cached?.providers && isUsableCatalog(cached, sourceUrl ? 1 : 3)) {
-      applyCatalog(cached);
-      console.log('[TokenMonitor] Using cached pricing data');
-      return;
+      if (applyCatalog(cached)) {
+        rememberCatalog(
+          'cache',
+          typeof cached?.source === 'string' ? cached.source : undefined,
+          typeof cached?.updatedAt === 'string' ? cached.updatedAt : undefined,
+        );
+        console.log('[TokenMonitor] Using cached pricing data');
+        return currentResult();
+      }
     }
   } catch { /* */ }
 
   if (!hasFetchedRates()) { setCustomRates(DEFAULT_RATES, 1, 'builtin'); }
-  console.log('[TokenMonitor] Using bundled pricing (all remote sources unavailable)');
+  if (activeOrigin === 'none') {
+    console.log('[TokenMonitor] No pricing catalog available (remote unreachable, no cache) — costs stay unknown');
+  }
+  return currentResult();
 }

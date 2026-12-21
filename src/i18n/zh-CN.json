@@ -69,5 +69,22 @@
   "budget.warningBody": "累计费用已超过 {0}",
   "panel.turnAiTime": "本轮AI耗时",
   "statusBar.turnAiTime": "AI耗时",
-  "tooltip.turnAiTime": "本轮AI耗时"
+  "statusBar.turnAvgSpeed": "本轮 {0}",
+  "tooltip.turnAiTime": "本轮AI耗时",
+  "tooltip.turnAvgSpeed": "本轮均速",
+  "tooltip.sessionAvgSpeed": "会话均速",
+  "panel.turnAvgSpeed": "本轮均速",
+  "panel.sessionAvgSpeed": "会话均速",
+  "panel.avgSpeed": "平均速度",
+  "panel.contextWindow": "上下文窗口",
+  "panel.contextRemaining": "剩余",
+  "tooltip.contextWindow": "上下文窗口",
+  "tooltip.contextUsed": "已用",
+  "tooltip.contextRemaining": "剩余",
+  "tooltip.contextSource": "窗口来源",
+  "context.source.override": "手动设置",
+  "context.source.model1m": "[1m] 模型",
+  "context.source.env": "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "context.source.modelNative": "模型默认",
+  "context.source.default": "默认"
 }

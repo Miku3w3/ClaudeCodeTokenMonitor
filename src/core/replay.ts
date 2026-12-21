@@ -6,8 +6,9 @@
  * emit it once, at the position of that line, so turn timing stays sensible.
  */
 import { parseLine } from '../parsers/TranscriptParser';
-import { normalizeUsage, isBetterSnapshot, type NormalizedUsage } from './usage';
+import { normalizeUsage, isBetterSnapshot, sameUsage, type NormalizedUsage } from './usage';
 import { normalizeModelName, calculateCostDetail, convertCurrency } from '../model/pricing';
+import { generationElapsedMs } from './speed';
 import type { PerMessageStats, CustomModelConfig } from '../model/types';
 
 interface ReplayEvent {
@@ -37,15 +38,33 @@ export function replayTranscriptLines(
     events.push({ event, order: order++ });
   }
 
-  const bestSnapshots = new Map<string, { usage: NormalizedUsage; order: number }>();
+  const bestSnapshots = new Map<string, { usage: NormalizedUsage; order: number; stopReason?: string; requestedModel?: string }>();
+  // First assistant line of each response tells when its first content block
+  // started streaming (later block lines carry their own, later starts).
+  const firstBlockStartByKey = new Map<string, number | null>();
   for (const { event, order: lineOrder } of events) {
     if (event.type !== 'assistant' || !event.usage) continue;
     const key = event.messageId || event.uuid;
     if (!key) continue;
+    if (!firstBlockStartByKey.has(key)) {
+      const start = typeof event.blockStartTs === 'number' && Number.isFinite(event.blockStartTs)
+        ? event.blockStartTs
+        : null;
+      firstBlockStartByKey.set(key, start);
+    }
     const usage = normalizeUsage(event.usage);
     const previous = bestSnapshots.get(key);
-    if (!previous || isBetterSnapshot(usage, previous.usage)) {
-      bestSnapshots.set(key, { usage, order: lineOrder });
+    // On identical token counts prefer the snapshot carrying stop_reason: that
+    // is the final line of the response and the timestamp speed is measured at.
+    const preferFinal = !previous || isBetterSnapshot(usage, previous.usage)
+      || (Boolean(event.stopReason) && !previous.stopReason && sameUsage(usage, previous.usage));
+    if (preferFinal) {
+      bestSnapshots.set(key, {
+        usage,
+        order: lineOrder,
+        stopReason: event.stopReason,
+        requestedModel: event.requestedModel ?? previous?.requestedModel,
+      });
     }
   }
 
@@ -91,8 +110,12 @@ export function replayTranscriptLines(
     const costCNY = detail.known ? convertCurrency(detail.amount, detail.currency, 'CNY') : 0;
 
     let thinkTime: number | null = null;
-    if (pendingTs !== null) {
-      thinkTime = tsMs - pendingTs;
+    const genStart = firstBlockStartByKey.get(key) ?? null;
+    const elapsedMs = Number.isFinite(tsMs) ? generationElapsedMs(genStart, pendingTs, tsMs) : null;
+    if (elapsedMs !== null) {
+      // Generation time when the first block's stream start is known; otherwise
+      // the request-start fallback (pendingTs, which includes the first-token wait).
+      thinkTime = elapsedMs;
       turnAccumMs += thinkTime;
       pendingTs = tsMs;
     }
@@ -101,8 +124,9 @@ export function replayTranscriptLines(
       uuid: event.uuid, messageId: key, timestamp: event.timestamp, isUserMessage: false,
       inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
       cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens,
-      model, costCNY, costNative: detail.amount, costCurrency: detail.currency,
+      model, requestedModel: best.requestedModel, costCNY, costNative: detail.amount, costCurrency: detail.currency,
       costKnown: detail.known, thinkingTimeMs: thinkTime,
+      stopReason: best.stopReason,
       turnAiTimeMs: turnAccumMs,
       source: source.kind, agentId: source.agentId, agentLabel: source.agentLabel,
     });

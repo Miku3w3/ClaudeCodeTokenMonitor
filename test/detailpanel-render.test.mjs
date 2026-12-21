@@ -44,6 +44,8 @@ const STRINGS = {
   'panel.inputTokens': 'Input', 'panel.cacheHits': 'Cache hits',
   'panel.outputTokens': 'Output', 'panel.messagesCount': 'messages',
   'panel.autoRefresh': 'Auto-refresh every {0}s', 'panel.turnAiTime': 'Turn AI time',
+  'panel.turnAvgSpeed': 'Turn avg', 'panel.sessionAvgSpeed': 'Session avg', 'panel.avgSpeed': 'Avg speed',
+  'panel.contextWindow': 'Context window', 'panel.contextRemaining': 'Remaining',
 };
 
 function makeEl(id) {
@@ -109,6 +111,11 @@ function sampleSession() {
     cumulativeInputTokens: 100000, cumulativeOutputTokens: 20000,
     cumulativeCacheReadTokens: 500000, cumulativeCostCNY: 1.5,
     totalTokens: 620000, messageCount: 3, turnAiTimeMs: 12000,
+    turnAvgSpeed: 480, sessionAvgSpeed: 450,
+    context: {
+      usedTokens: 61729, totalTokens: 1000000, percent: 6.1729,
+      remainingTokens: 938271, model: 'deepseek-v4.1-flash[1m]', source: 'model1m',
+    },
     messages: [
       {
         uuid: 'u1', timestamp: '2026-10-21T01:00:00Z', isUserMessage: true,
@@ -133,6 +140,7 @@ function sampleSession() {
     modelStats: [{
       model: 'deepseek-v4.1-flash', tokens: 620000, cost: 1.5,
       inputTokens: 150000, cacheHits: 500000, cacheMiss: 100000, outputTokens: 20000,
+      outputSpeed: 1500,
     }],
     lastUpdatedAt: '2026-10-21T01:00:21Z',
   };
@@ -235,6 +243,76 @@ test('agentStats suppresses the split when the session had no subagents', () => 
   };
   api.renderFull(session);
   assert.ok(!appEl.innerHTML.includes('Agent split'));
+});
+
+test('turn/session average cards and per-model avg speed are shown; last/per-message speeds are gone', () => {
+  const { api, appEl } = bootWebview();
+  const session = sampleSession();
+  session.modelStats.push({
+    model: 'deepseek-flash', tokens: 1000, cost: 0.1,
+    inputTokens: 500, cacheHits: 0, cacheMiss: 500, outputTokens: 500, outputSpeed: 750,
+  });
+  api.renderFull(session);
+  const html = appEl.innerHTML;
+  assert.ok(html.includes('Turn avg'), 'turn average card label');
+  assert.ok(html.includes('480 token/s'), 'turn average card value');
+  assert.ok(html.includes('Session avg'), 'session average card label');
+  assert.ok(html.includes('450 token/s'), 'session average card value');
+  assert.ok(html.includes('Avg speed'), 'per-model average speed label');
+  assert.ok(html.includes('1500 token/s'), 'first model average speed');
+  assert.ok(html.includes('750 token/s'), 'second model average speed');
+  assert.ok(!html.includes('Last speed'), 'no recent speed card');
+  assert.ok(!html.includes('Speed</th>'), 'no per-message speed column');
+  assert.ok(!html.includes('1000 token/s') && !html.includes('2000 token/s'), 'no per-message speeds');
+  assert.ok(!/Generating/i.test(html), 'no Generating placeholder');
+  assert.ok(!html.includes('??'), 'no missing i18n keys');
+});
+
+test('context card shows used / total / percent, remaining and a progress bar', () => {
+  const { api, appEl } = bootWebview();
+  api.renderFull(sampleSession());
+  const html = appEl.innerHTML;
+  assert.ok(html.includes('context-card'), 'context card rendered');
+  assert.ok(html.includes('Context window'), 'context card label');
+  assert.ok(html.includes('61.7K / 1.0M (6.2%)'), 'used / total / percent');
+  assert.ok(html.includes('context-fill"') || html.includes('context-fill '), 'progress fill rendered');
+  assert.ok(html.includes('width:6.2%'), 'progress width follows the percentage');
+  assert.ok(!html.includes('context-fill warn') && !html.includes('context-fill danger'), 'normal level has no warning class');
+  assert.ok(html.includes('Remaining: 938K'), 'remaining tokens line');
+});
+
+test('context bar turns warning yellow at 80% and red at 90%', () => {
+  const { api, appEl } = bootWebview();
+  const session = sampleSession();
+  session.context = {
+    usedTokens: 850000, totalTokens: 1000000, percent: 85,
+    remainingTokens: 150000, model: 'deepseek-v4.1-flash[1m]', source: 'model1m',
+  };
+  api.renderFull(session);
+  assert.ok(appEl.innerHTML.includes('context-fill warn'), 'warn class at 85%');
+  assert.ok(appEl.innerHTML.includes('width:85.0%'));
+
+  session.context = { ...session.context, usedTokens: 920000, percent: 92, remainingTokens: 80000 };
+  api.renderFull(session);
+  assert.ok(appEl.innerHTML.includes('context-fill danger'), 'danger class at 92%');
+  assert.ok(appEl.innerHTML.includes('(92%)'));
+});
+
+test('context card hides without data and clamps bar width at 100%', () => {
+  const { api, appEl } = bootWebview();
+  const session = sampleSession();
+  session.context = null;
+  api.renderFull(session);
+  assert.ok(!appEl.innerHTML.includes('context-card'), 'no context card when null');
+
+  session.context = {
+    usedTokens: 1100000, totalTokens: 1000000, percent: 110,
+    remainingTokens: 0, model: 'deepseek-v4.1-flash[1m]', source: 'model1m',
+  };
+  api.renderFull(session);
+  assert.ok(appEl.innerHTML.includes('context-fill danger'));
+  assert.ok(appEl.innerHTML.includes('width:100.0%'), 'bar width clamps to 100%');
+  assert.ok(appEl.innerHTML.includes('(110%)'), 'percentage itself is not clamped');
 });
 
 test('split bar colours follow the theme: main green, subagent purple', () => {

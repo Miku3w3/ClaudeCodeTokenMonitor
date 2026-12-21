@@ -54,6 +54,10 @@ fs.writeFileSync(nestedFile, jsonl([
 
 const SessionStore = require('../out/data/SessionStore.js');
 const pricing = require('../out/model/pricing.js');
+// No built-in price table in production; tests load the fixture catalog.
+pricing.setPricingCatalog(JSON.parse(
+  fs.readFileSync(new URL('./fixtures/pricing.catalog.json', import.meta.url), 'utf-8'),
+));
 
 test('scanAndIndex dedupes snapshots, includes subagents, and never stores NaN', () => {
   const index = SessionStore.scanAndIndex();
@@ -70,7 +74,7 @@ test('scanAndIndex dedupes snapshots, includes subagents, and never stores NaN',
   assert.equal(entry.title, 'Hello title');
 
   const onDisk = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'token-tracker', 'sessions.json'), 'utf-8'));
-  assert.equal(onDisk.version, 5);
+  assert.equal(onDisk.version, 6);
   assert.equal(typeof onDisk.pricingStamp, 'string');
   assert.ok(onDisk.pricingStamp.length > 0);
   assert.equal(onDisk.sessions[sessionId].totalCostCNY, entry.totalCostCNY);
@@ -123,6 +127,26 @@ test('a price change re-prices sessions whose files never changed', () => {
   pricing.setPricingCatalog(original);
   const restored = SessionStore.scanAndIndex().sessions[sessionId].totalCostCNY;
   assert.equal(Math.round(restored * 1e6), Math.round(before * 1e6));
+});
+
+test('synthetic API-error placeholder lines never become messages or unknown prices', () => {
+  const before = SessionStore.scanAndIndex().sessions[sessionId];
+  fs.appendFileSync(mainFile, jsonl([{
+    type: 'assistant', uuid: 'syn-1', sessionId, cwd: 'D:\\Jobs\\test-proj',
+    timestamp: '2026-10-21T02:02:00.000Z',
+    message: {
+      id: 'msg-synthetic', role: 'assistant', model: '<synthetic>',
+      content: [{ type: 'text', text: 'API Error: Connection lost mid-response.' }],
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }]), 'utf-8');
+
+  const after = SessionStore.scanAndIndex().sessions[sessionId];
+  assert.equal(after.messageCount, before.messageCount);
+  assert.equal(after.totalOutputTokens, before.totalOutputTokens);
+  assert.equal(after.totalInputTokens, before.totalInputTokens);
+  assert.equal(after.totalCostCNY, before.totalCostCNY);
+  assert.notEqual(after.primaryModel, '<synthetic>');
 });
 
 test.after(() => {
