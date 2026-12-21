@@ -100,6 +100,19 @@ tag 必须带 `v` 前缀,且与 `package.json` 版本完全一致。**tag 只是
 
 ---
 
+## 5.5 VirusTotal 扫毒(必须做,不是可选项)
+
+每次发布都必须上传 **与 GitHub Release 附件 / Marketplace 完全相同的那个 vsix** 到 VirusTotal 扫一次(历史上每次都做;2026-12-21 曾把它误标成可选并被用户纠正):
+
+1. 打开 <https://www.virustotal.com/gui/home/upload>,上传 `archive/vsix-history/claude-code-token-monitor-<version>.vsix`,等扫描完成
+2. 复制报告链接(形如 `https://www.virustotal.com/gui/file/<sha256>?nocache=1`),确认里面的 SHA-256 与 `certutil -hashfile <vsix> SHA256` 一致
+3. 把链接写进 `docs/release-notes-v<version>.md` 英文 `🔐 Verification` 与中文 `🔐 校验` 两节;如果 Release 已发布,重新粘贴/编辑 GitHub Release 正文,并提交 master 上的 release notes 文件
+4. 核对报告能打开、有检出统计
+
+> 可以先在 release notes 里预留链接,但**仍必须提醒用户上传扫毒并在发布后确认报告已生成**——不能因为链接已写好就当这一步做完了。
+
+---
+
 ## 6. 上架 VS Code Marketplace
 
 需要 Azure DevOps 的 Personal Access Token(PAT),只需要 **Marketplace → Manage** 权限。
@@ -120,6 +133,7 @@ npx vsce publish --packagePath archive/vsix-history/claude-code-token-monitor-<v
 ## 7. 发布后核对
 
 - [ ] <https://github.com/Miku3w3/ClaudeCodeTokenMonitor/releases> 里新版本在、vsix 能下载
+- [ ] VirusTotal 报告已生成,链接已写进 release notes(英文 Verification + 中文校验)与 GitHub Release 正文
 - [ ] <https://marketplace.visualstudio.com/items?itemName=Miku3w3.claude-code-token-monitor> 版本号已更新
 - [ ] Marketplace 页面上的 README 渲染正常(图片不挂、表格不错位)
 - [ ] 本机已装同版本 vsix 并手测过
